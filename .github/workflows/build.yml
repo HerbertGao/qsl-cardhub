@@ -133,6 +133,7 @@ jobs:
           if cargo tauri --version >/dev/null 2>&1; then
             cargo tauri --version
           else
+            rm -f ~/.cargo/bin/cargo-tauri ~/.cargo/bin/cargo-tauri.exe
             cargo install tauri-cli --version "${TAURI_CLI_VERSION}" --locked
           fi
 
