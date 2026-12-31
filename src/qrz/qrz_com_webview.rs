@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub const WEBVIEW_LABEL: &str = "qrz_com_hidden";
@@ -235,16 +235,55 @@ async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
     Ok(probe.awaiting_user)
 }
 
-/// 进入登录页；若已在同 URL 则强制刷新，避免残留上一次失败提示阻碍重试。
-async fn navigate_login_fresh(win: &WebviewWindow) -> Result<()> {
-    let parsed = Url::parse(LOGIN_URL).with_context(|| format!("无效 URL: {LOGIN_URL}"))?;
-    if win.url().ok().as_ref() == Some(&parsed) {
-        win.eval("location.reload()")
-            .context("刷新 QRZ.com 登录页失败")?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        return Ok(());
+const LOGIN_PAGE_READY_JS: &str = r#"
+(() => ({
+  ready: document.readyState === 'complete',
+  cloudflare: /just a moment|checking your browser/i.test(
+    (document.body && document.body.innerText) || ''
+  ),
+}))()
+"#;
+
+async fn wait_for_login_page_ready(win: &WebviewWindow) -> Result<()> {
+    #[derive(Deserialize)]
+    struct ReadyProbe {
+        ready: bool,
+        cloudflare: bool,
     }
-    navigate(win, LOGIN_URL).await
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let raw = eval_json_async(win.clone(), LOGIN_PAGE_READY_JS.to_string()).await?;
+        let probe: ReadyProbe = serde_json::from_str(&raw).unwrap_or(ReadyProbe {
+            ready: false,
+            cloudflare: true,
+        });
+        if probe.ready && !probe.cloudflare {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(anyhow!("等待 QRZ.com 登录页加载完成超时"))
+}
+
+/// 打开干净的登录页（带 nonce 查询参数，避免 `navigate` 同 URL 跳过与 `reload` 丢弃验证进度）。
+async fn navigate_login_fresh(win: &WebviewWindow) -> Result<()> {
+    if win.is_visible().unwrap_or(false) || CHALLENGE_UI_SHOWN.load(Ordering::SeqCst) {
+        if page_awaiting_user_interaction(win).await? {
+            return handle_interactive_challenge(win);
+        }
+        clear_challenge_ui_markers(win);
+        let _ = win.hide();
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fresh_url = format!("{LOGIN_URL}?_qsl={nonce}");
+    let parsed = Url::parse(&fresh_url).with_context(|| format!("无效 URL: {fresh_url}"))?;
+    win.navigate(parsed).context("导航至 QRZ.com 登录页失败")?;
+    wait_for_login_page_ready(win).await
 }
 
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
@@ -507,7 +546,18 @@ where
 /// 在隐藏 Webview 中完成多步登录（凭据仅注入到 Webview JS，不写入日志）。
 pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> Result<()> {
     let win = ensure_hidden_webview(app)?;
-    navigate_login_fresh(&win).await?;
+
+    if page_awaiting_user_interaction(&win).await? {
+        return handle_interactive_challenge(&win);
+    }
+
+    let resume_after_user_challenge =
+        win.is_visible().unwrap_or(false) || CHALLENGE_UI_SHOWN.load(Ordering::SeqCst);
+    if resume_after_user_challenge {
+        log::debug!("QRZ.com 登录在现有 Webview 页面继续（保留刚完成的人机/2FA 上下文）");
+    } else {
+        navigate_login_fresh(&win).await?;
+    }
     reset_login_flags(&win).await?;
 
     let user_js = js_string(username);
