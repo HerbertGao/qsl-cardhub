@@ -1,0 +1,58 @@
+version: 2
+updates:
+  # Rust workspace（根 Cargo.toml / Cargo.lock）。
+  # minor+patch 合并为每周一次 PR；major 单独开 PR，避免阻塞常规安全更新。
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # 桌面前端（pnpm，web/package.json）。
+  # @tauri-apps/* 与 Cargo 侧 Tauri 需在 CI 中对齐主次版本，故 npm 侧相关包同 PR 内一并更新；
+  # 不能与 Cargo 同 PR，其余生产/开发依赖的 minor+patch 再各合并一组。
+  - package-ecosystem: npm
+    directory: "/web"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      tauri-apps:
+        patterns: ["@tauri-apps/*"]
+      web-production:
+        dependency-type: production
+        exclude-patterns: ["@tauri-apps/*"]
+        update-types: [minor, patch]
+      web-development:
+        dependency-type: development
+        update-types: [minor, patch]
+
+  # Cloudflare Workers 查询服务（pnpm，独立子项目）。
+  - package-ecosystem: npm
+    directory: "/web_query_service"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      wqs-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # .github/workflows 中的 Actions 引用。
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
