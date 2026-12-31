@@ -86,7 +86,7 @@ hostname = "0.4"
 
 # HTTP 客户端
 reqwest = { version = "0.13.1", features = ["blocking", "cookies", "json", "form", "multipart"] }
-scraper = "0.25.0"
+scraper = "0.29.0"
 encoding_rs = "0.8"
 
 # 顺丰速运集成
