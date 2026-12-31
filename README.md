@@ -76,6 +76,10 @@ cargo tauri dev
 
 [MIT License](LICENSE)
 
+## 文档
+
+维护者与贡献者：[AGENTS.md](AGENTS.md)、[docs/development.md](docs/development.md)。部署与 API 说明见 [docs/](docs/) 目录。
+
 ## 相关链接
 
 - [项目主页](https://github.com/HerbertGao/qsl-cardhub)

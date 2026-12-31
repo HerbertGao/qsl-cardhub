@@ -550,7 +550,7 @@ GitHub Actions 工作流会设置这些变量，本地脚本依赖默认值。
 - [GitHub Actions 工作流文档](../.github/workflows/README.md)
 - [项目 README](../README.md)
 - [Tauri 官方文档](https://tauri.app/)
-- [OpenSpec 构建规范](../openspec/changes/build-and-packaging/)
+- [开发指南](../docs/development.md)
 
 ---
 

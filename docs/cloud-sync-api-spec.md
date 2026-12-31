@@ -1,8 +1,7 @@
 # 云端同步 API 规范（自托管实现指引）
 
-> **本文档为非规范性（non-normative）的自托管实现指引。**
-> 同步面契约的**唯一真源**是 OpenSpec 主规范 [`openspec/specs/cloud-backend-api/spec.md`](../openspec/specs/cloud-backend-api/spec.md)（及其引用的 `tenant-isolation`、`cloud-sync-versioning` 规范）。本文档**跟踪**该主规范，便于自托管者实现一个能与桌面端对接的同步后端；**任何冲突一律以 `cloud-backend-api` 主规范为准**。
-> 因此，下文所有端点字段以**示例 / 样例**呈现（标注「规范以 `cloud-backend-api` 为准」），而**不**写成「系统必须……」这类与主规范平行的规范性断言——避免归档后形成两份会相互漂移的契约真源。
+> **本文档为自托管者与二次开发者的同步面 API 参考。**
+> 权威实现见本仓库 [`web_query_service/`](../web_query_service/)（`src/worker/index.js`）。字段与错误码以该实现及本文档为准；桌面端行为以已发布版本为准。
 
 ## 概述
 
@@ -15,7 +14,7 @@ QSL-CardHub 支持把本地数据全量同步到云端 API（官方实现见本�
 
 ## 认证与租户模型
 
-> 规范以 `cloud-backend-api` 为准（见「写入/探活端点声明租户交叉校验」「云端接收同步数据接口」需求）。下为实现指引示例。
+下述为端点与字段说明（与官方 Worker 实现对齐）。
 
 所有同步端点（`/ping`·`/sync`·`/pull`）在请求头携带 Bearer Key：
 
@@ -47,7 +46,7 @@ Authorization: Bearer <your_key>
 
 ## 端点契约（示例）
 
-> 以下请求 / 响应样例标注了字段类型与 null 情形，**规范以 `cloud-backend-api` 为准**。
+> 以下请求 / 响应样例标注了字段类型与 null 情形。
 
 ### 1. 连接测试 GET /ping
 
@@ -203,7 +202,7 @@ X-Tenant-Id: default        # 可选
 
 ## 数据结构定义
 
-> 字段形态以桌面端 `export_database()` 与 `cloud-backend-api` 为准；下为概览示例。
+> 字段形态以桌面端 `export_database()` 与官方 Worker 实现为准；下为概览示例。
 
 ### Project（项目）
 
@@ -261,7 +260,7 @@ X-Tenant-Id: default        # 可选
 
 ## 端点路径与租户身份
 
-> 规范以 `cloud-backend-api`（及 `tenant-path-routing`）为准。
+> 与 [multi-tenant-design.md](multi-tenant-design.md) 及官方 Worker 路由行为一致。
 
 - **同步端点为裸路径**：`/ping`·`/sync`·`/pull` 均为裸路径，租户身份经 `Authorization: Bearer` + 可选 `X-Tenant-Id` 头解析，**不**经 URL 路径。
 - **`/t/<slug>/` 前缀在这三个端点上返回 404**：`/t/<slug>/` 路径前缀仅作用于**公共查询面**（按呼号查询）；官方 worker 对 `/t/<slug>/ping`·`/t/<slug>/sync`·`/t/<slug>/pull` 一律返回 **404**。自托管者**禁止**把同步 `api_url` 配成 `/t/<slug>` 形式——应直接指向裸域名根（如 `https://<你的域名>`）。
@@ -281,5 +280,6 @@ X-Tenant-Id: default        # 可选
 
 ## 更新历史
 
-- 2026-06-18（阶段 4-C4）：重写到当前多租户契约——声明本文档非规范性、契约真源为 `cloud-backend-api`；以示例呈现 Bearer 表驱动租户解析 + 可选 `X-Tenant-Id` 交叉校验（401 `auth_failed` / 403 `tenant_mismatch`）、`POST /sync` 必填 `client_id`（仅溯源非归属）+ OCC `base_version`/`force`/409/`server_version`、新增 `GET /pull`（JSON/布尔列还原）、同步端点裸路径（`/t/<slug>/` 返 404）；删除过时单一 `API_KEY` / `client_id` 当隔离键 / Express 示例。
+- 2026-06-18（阶段 4-C4）：重写到当前多租户契约——Bearer 表驱动租户解析 + 可选 `X-Tenant-Id` 交叉校验（401 `auth_failed` / 403 `tenant_mismatch`）、`POST /sync` 必填 `client_id`（仅溯源非归属）+ OCC `base_version`/`force`/409/`server_version`、新增 `GET /pull`（JSON/布尔列还原）、同步端点裸路径（`/t/<slug>/` 返 404）；删除过时单一 `API_KEY` / `client_id` 当隔离键 / Express 示例。
+- 2026-12-31：去掉对已移除 OpenSpec 目录的引用，本文档作为自托管同步 API 的仓库内参考。
 - 2026-01-23：初始版本（多租户改造前，已废弃）。

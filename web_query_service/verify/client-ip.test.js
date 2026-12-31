@@ -1,8 +1,7 @@
 /**
  * trusted-client-ip 纯函数单测。
  *
- * 覆盖黑盒（worker smoke）打不到的边界，与
- * openspec/changes/fix-cdn-real-ip/specs/trusted-client-ip/spec.md 的判定规则与全部场景对齐。
+ * 覆盖黑盒（worker smoke）打不到的边界，与 Worker 内 trusted-client-ip 判定规则对齐。
  *
  * 信任信号 = 密钥回源头 X-Origin-Auth（CDN 覆盖语义注入）+ 受信真实 IP 头 Ali-Cdn-Real-Ip。
  *
