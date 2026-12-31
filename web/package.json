@@ -14,7 +14,8 @@
     "preview": "vite preview",
     "type-check": "vue-tsc --noEmit",
     "lint": "eslint .",
-    "lint:fix": "eslint . --fix"
+    "lint:fix": "eslint . --fix",
+    "check:tauri-versions": "node ../scripts/check-tauri-versions.js"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.0",

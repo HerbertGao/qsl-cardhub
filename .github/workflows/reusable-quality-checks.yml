@@ -32,6 +32,10 @@ jobs:
         working-directory: web
         run: pnpm install --frozen-lockfile
 
+      - name: Tauri 主次版本一致性
+        working-directory: web
+        run: pnpm run check:tauri-versions
+
       - name: TypeScript 类型检查
         working-directory: web
         run: pnpm run type-check
