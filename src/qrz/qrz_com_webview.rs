@@ -295,12 +295,14 @@ async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
 const LOGIN_PAGE_READY_JS: &str = r#"
 (() => {
   const bodyText = (document.body && document.body.innerText) || '';
+  const on_qrz = location.hostname.includes('qrz.com');
   return {
     ready: document.readyState === 'complete',
     cloudflare: /just a moment|checking your browser/i.test(bodyText),
     on_login:
-      location.hostname.includes('qrz.com')
+      on_qrz
       && (location.pathname.includes('/login') || /log in to qrz/i.test(bodyText)),
+    session_logged_in: on_qrz && document.cookie.includes('xf_session='),
   };
 })()
 "#;
@@ -312,6 +314,8 @@ async fn wait_for_login_page_ready(win: &WebviewWindow, expect_login_page: bool)
         cloudflare: bool,
         #[serde(default)]
         on_login: bool,
+        #[serde(default)]
+        session_logged_in: bool,
     }
 
     let deadline = Instant::now() + PAGE_TIMEOUT;
@@ -321,12 +325,13 @@ async fn wait_for_login_page_ready(win: &WebviewWindow, expect_login_page: bool)
             ready: false,
             cloudflare: true,
             on_login: false,
+            session_logged_in: false,
         });
         if !probe.ready || probe.cloudflare {
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
         }
-        if expect_login_page && !probe.on_login {
+        if expect_login_page && !probe.on_login && !probe.session_logged_in {
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
         }
@@ -921,5 +926,7 @@ mod eval_transport_tests {
     fn login_page_ready_probe_includes_login_path() {
         assert!(super::LOGIN_PAGE_READY_JS.contains("on_login"));
         assert!(super::LOGIN_PAGE_READY_JS.contains("/login"));
+        assert!(super::LOGIN_PAGE_READY_JS.contains("session_logged_in"));
+        assert!(super::LOGIN_PAGE_READY_JS.contains("xf_session"));
     }
 }
