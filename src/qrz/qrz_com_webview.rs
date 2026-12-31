@@ -52,6 +52,16 @@ struct LoginStepResult {
     status: String,
     captcha: Option<bool>,
     needs_user: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn login_failure_message(step: &LoginStepResult, fallback: &str) -> String {
+    step.reason
+        .as_ref()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// 确保隐藏 Webview 存在（Cookie 由系统 WebView 持久化，同一 label 复用会话）。
@@ -335,7 +345,8 @@ fn probe_callsign_page_js() -> &'static str {
 "#
 }
 
-fn login_step_js(username_json: &str, password_json: &str) -> String {
+/// 生成登录页单步驱动脚本（供 Webview `eval`；单元测试校验步骤顺序与可见性判断）。
+pub(crate) fn login_step_js(username_json: &str, password_json: &str) -> String {
     let otp_selector =
         serde_json::to_string(OTP_INPUT_SELECTOR).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -366,32 +377,36 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
       return {{ status: 'logged_in' }};
     }}
 
-    const passInput = document.querySelector('input[type="password"]:not([disabled])');
-    if (passInput && sessionStorage.getItem('qsl_qrz_pass_sent') !== '1') {{
-      passInput.focus();
-      passInput.value = pass;
-      passInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
-      passInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
-      const submit = document.querySelector('button[type="submit"], input[type="submit"], button.login, form button');
-      if (submit) {{
-        sessionStorage.setItem('qsl_qrz_pass_sent', '1');
-        submit.click();
-        return {{ status: 'password_submitted' }};
-      }}
-      return {{ status: 'password_ready' }};
-    }}
-
     const userInput = document.querySelector(
       'input[name="username"], input[name="callsign"], input#username, input[type="email"]'
     );
-    if (userInput && sessionStorage.getItem('qsl_qrz_user_sent') !== '1') {{
+    const passInput = document.querySelector('input[type="password"]:not([disabled])');
+    const visibleSubmit = () =>
+      Array.from(
+        document.querySelectorAll(
+          'button[type="submit"], input[type="submit"], button.login, form button, button'
+        )
+      ).find((el) => visible(el) && !el.disabled);
+
+    const loginErrorMatch = bodyText.match(
+      /the username you entered is not valid|incorrect|invalid credentials|login failed|错误|失败/i
+    );
+    if (loginErrorMatch) {{
+      sessionStorage.removeItem('qsl_qrz_user_sent');
+      sessionStorage.removeItem('qsl_qrz_pass_sent');
+      return {{ status: 'login_failed', reason: loginErrorMatch[0] }};
+    }}
+
+    if (userInput && visible(userInput) && sessionStorage.getItem('qsl_qrz_user_sent') !== '1') {{
       userInput.focus();
       userInput.value = user;
       userInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
       userInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
       const buttons = Array.from(document.querySelectorAll('button'));
-      const nextBtn = buttons.find(b => /next|continue|下一步/i.test((b.innerText || '').trim()));
-      const submit = nextBtn || document.querySelector('button[type="submit"], input[type="submit"]');
+      const nextBtn = buttons.find(
+        (b) => visible(b) && /next|continue|下一步/i.test((b.innerText || '').trim())
+      );
+      const submit = nextBtn || visibleSubmit();
       if (submit) {{
         sessionStorage.setItem('qsl_qrz_user_sent', '1');
         submit.click();
@@ -400,13 +415,29 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
       return {{ status: 'username_ready' }};
     }}
 
-    if (/incorrect|invalid credentials|login failed|错误|失败/i.test(bodyText)) {{
-      return {{ status: 'login_failed' }};
+    if (passInput && visible(passInput) && sessionStorage.getItem('qsl_qrz_pass_sent') !== '1') {{
+      passInput.focus();
+      passInput.value = pass;
+      passInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      passInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      const buttons = Array.from(document.querySelectorAll('button'));
+      const signInBtn = buttons.find(
+        (b) =>
+          visible(b)
+          && /sign in|log in|登录/i.test((b.innerText || '').trim())
+      );
+      const submit = signInBtn || visibleSubmit();
+      if (submit) {{
+        sessionStorage.setItem('qsl_qrz_pass_sent', '1');
+        submit.click();
+        return {{ status: 'password_submitted' }};
+      }}
+      return {{ status: 'password_ready' }};
     }}
 
     return {{ status: 'waiting' }};
   }} catch (e) {{
-    return {{ status: 'error' }};
+    return {{ status: 'error', reason: String(e) }};
   }}
 }})()
 "#,
@@ -469,9 +500,19 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
 
     let started = Instant::now();
     let mut cooldown_until = Instant::now();
+    let mut last_status = "init".to_string();
     loop {
         if started.elapsed() > PAGE_TIMEOUT {
-            return Err(anyhow!("QRZ.com 登录超时"));
+            log::error!(
+                "QRZ.com 登录超时（{} 秒），最后步骤状态: {}",
+                PAGE_TIMEOUT.as_secs(),
+                last_status
+            );
+            return Err(anyhow!(
+                "登录超时（{} 秒），最后步骤: {}",
+                PAGE_TIMEOUT.as_secs(),
+                last_status
+            ));
         }
         if Instant::now() < cooldown_until {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -483,7 +524,13 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
             status: "waiting".to_string(),
             captcha: None,
             needs_user: None,
+            reason: Some(format!("无法解析登录步骤 JSON: {raw}")),
         });
+
+        if step.status != last_status {
+            log::debug!("QRZ.com 登录步骤: {}", step.status);
+            last_status = step.status.clone();
+        }
 
         if step.captcha == Some(true) || step.status == "captcha" {
             return handle_interactive_challenge(&win);
@@ -492,7 +539,14 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
             return handle_interactive_challenge(&win);
         }
         if step.status == "login_failed" {
-            return Err(anyhow!("QRZ.com 登录失败，请检查呼号与密码是否正确"));
+            let msg = login_failure_message(&step, "登录页返回失败，请检查呼号与密码是否正确");
+            log::warn!("QRZ.com 登录被拒绝: {}", msg);
+            return Err(anyhow!(msg));
+        }
+        if step.status == "error" {
+            let msg = login_failure_message(&step, "登录页脚本执行错误");
+            log::error!("QRZ.com 登录步骤错误: {}", msg);
+            return Err(anyhow!(msg));
         }
         if step.status == "logged_in" {
             log::info!("QRZ.com Webview 登录成功");
@@ -578,4 +632,66 @@ pub async fn webview_logout(app: &AppHandle) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     webview_clear_browsing_data(app)
+}
+
+#[cfg(test)]
+mod login_step_tests {
+    use super::login_step_js;
+
+    /// 在生成脚本中定位某段逻辑的起始下标（用于断言步骤顺序）。
+    fn section_start(script: &str, needle: &str) -> usize {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("登录脚本缺少预期片段: {needle}"))
+    }
+
+    #[test]
+    fn login_step_submits_username_before_password() {
+        let script = login_step_js(&"\"W1TEST\"".to_string(), &"\"secret\"".to_string());
+        let user_pos = section_start(&script, "username_submitted");
+        let pass_pos = section_start(&script, "password_submitted");
+        assert!(
+            user_pos < pass_pos,
+            "应先处理可见呼号步骤，再处理可见密码步骤"
+        );
+    }
+
+    #[test]
+    fn login_step_requires_visible_password_field() {
+        let script = login_step_js(&"\"W1TEST\"".to_string(), &"\"secret\"".to_string());
+        assert!(
+            script.contains("passInput && visible(passInput)"),
+            "密码提交必须等待密码框可见"
+        );
+        assert!(
+            script.contains("userInput && visible(userInput)"),
+            "呼号提交必须等待呼号框可见"
+        );
+    }
+
+    #[test]
+    fn login_step_only_clicks_visible_submit_controls() {
+        let script = login_step_js(&"\"W1TEST\"".to_string(), &"\"secret\"".to_string());
+        assert!(
+            script.contains("visibleSubmit"),
+            "应通过 visibleSubmit 仅点击可见提交控件"
+        );
+        assert!(
+            script.contains("(b) => visible(b) && /next|continue"),
+            "Next 按钮也应先检查可见性"
+        );
+    }
+
+    #[test]
+    fn login_step_clears_flags_on_page_login_error() {
+        let script = login_step_js(&"\"W1TEST\"".to_string(), &"\"secret\"".to_string());
+        assert!(
+            script.contains("the username you entered is not valid"),
+            "应识别 QRZ 呼号无效提示"
+        );
+        assert!(
+            script.contains("sessionStorage.removeItem('qsl_qrz_pass_sent')"),
+            "登录错误时应清除 pass_sent 避免卡死"
+        );
+    }
 }
