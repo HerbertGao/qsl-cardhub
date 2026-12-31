@@ -21,7 +21,31 @@ const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
 const WEBVIEW_STUB_HTML_URL: &str = "data:text/html;charset=utf-8,<!DOCTYPE%20html><html><head><title>QRZ</title></head><body></body></html>";
 
 static EVAL_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
-static WEBVIEW_EVAL_CALLBACK_READY: AtomicBool = AtomicBool::new(false);
+/// 每创建一次隐藏 Webview 递增；`eval_with_callback` 预热完成时记录对应代数。
+static WEBVIEW_INSTANCE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WEBVIEW_EVAL_READY_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn webview_eval_runtime_is_ready(instance_gen: u64, ready_gen: u64) -> bool {
+    instance_gen == ready_gen
+}
+
+fn invalidate_webview_eval_runtime() {
+    WEBVIEW_EVAL_READY_GENERATION.store(u64::MAX, Ordering::SeqCst);
+}
+
+fn webview_eval_runtime_is_ready_for_current() -> bool {
+    webview_eval_runtime_is_ready(
+        WEBVIEW_INSTANCE_GENERATION.load(Ordering::SeqCst),
+        WEBVIEW_EVAL_READY_GENERATION.load(Ordering::SeqCst),
+    )
+}
+
+fn mark_webview_eval_runtime_ready() {
+    WEBVIEW_EVAL_READY_GENERATION.store(
+        WEBVIEW_INSTANCE_GENERATION.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+}
 static CHALLENGE_UI_SHOWN: AtomicBool = AtomicBool::new(false);
 
 const OTP_INPUT_SELECTOR: &str = r#"input[autocomplete="one-time-code"], input[name="2fcode"], input[name*="2fcode" i], input[id*="2fcode" i], input[name*="otp" i], input[name*="2fa" i]"#;
@@ -65,6 +89,9 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
         return Ok(win);
     }
 
+    WEBVIEW_INSTANCE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    invalidate_webview_eval_runtime();
+
     let win = WebviewWindowBuilder::new(
         app,
         WEBVIEW_LABEL,
@@ -90,7 +117,7 @@ pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
         .context("清除 QRZ.com Webview 浏览数据失败")?;
     let _ = win.hide();
     CHALLENGE_UI_SHOWN.store(false, Ordering::SeqCst);
-    WEBVIEW_EVAL_CALLBACK_READY.store(false, Ordering::SeqCst);
+    invalidate_webview_eval_runtime();
     Ok(())
 }
 
@@ -143,27 +170,46 @@ fn js_string(value: &str) -> String {
 
 /// wry 在 WebView 首次 navigation commit 之前会把 eval 入队且**不带** completion handler。
 /// 须先完成一次可 commit 的导航并探测回调，再执行正式 `eval_with_callback`。
+fn webview_url_is_qrz_host(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.contains("qrz.com")))
+        .unwrap_or(false)
+}
+
+fn webview_on_qrz_login_path(win: &WebviewWindow) -> bool {
+    win.url()
+        .ok()
+        .map(|u| {
+            u.host_str().map(|h| h.contains("qrz.com")).unwrap_or(false)
+                && u.path().contains("/login")
+        })
+        .unwrap_or(false)
+}
+
 async fn ensure_webview_eval_runtime(win: &WebviewWindow) -> Result<()> {
-    if WEBVIEW_EVAL_CALLBACK_READY.load(Ordering::SeqCst) {
+    if webview_eval_runtime_is_ready_for_current() {
         return Ok(());
     }
 
-    let current_url = win
-        .url()
-        .map(|u| u.to_string())
-        .unwrap_or_default();
-    if current_url.is_empty() || current_url == "about:blank" {
+    let current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+
+    // 仅在确实停在 about:blank 时加载 stub；勿在 URL 暂空或正在进入 QRZ 时打断导航。
+    if current_url == "about:blank" {
         let parsed = Url::parse(WEBVIEW_STUB_HTML_URL).context("无效 Webview 预热 URL")?;
         win.navigate(parsed).context("Webview 预热导航失败")?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    } else if current_url.starts_with("data:") || webview_url_is_qrz_host(&current_url) {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    } else if !current_url.is_empty() {
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    // 首屏 commit 前不可用 completion handler；用固定等待触发 navigation commit（见 wry pending_scripts）。
-    tokio::time::sleep(Duration::from_millis(800)).await;
 
     eval_json_async_impl(win.clone(), "({ qsl_warmup: true })".to_string())
         .await
         .context("Webview eval 回调预热失败")?;
 
-    WEBVIEW_EVAL_CALLBACK_READY.store(true, Ordering::SeqCst);
+    mark_webview_eval_runtime_ready();
     log::debug!("QRZ.com Webview eval_with_callback 运行时已就绪");
     Ok(())
 }
@@ -235,34 +281,49 @@ async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
 }
 
 const LOGIN_PAGE_READY_JS: &str = r#"
-(() => ({
-  ready: document.readyState === 'complete',
-  cloudflare: /just a moment|checking your browser/i.test(
-    (document.body && document.body.innerText) || ''
-  ),
-}))()
+(() => {
+  const bodyText = (document.body && document.body.innerText) || '';
+  return {
+    ready: document.readyState === 'complete',
+    cloudflare: /just a moment|checking your browser/i.test(bodyText),
+    on_login:
+      location.hostname.includes('qrz.com')
+      && (location.pathname.includes('/login') || /log in to qrz/i.test(bodyText)),
+  };
+})()
 "#;
 
-async fn wait_for_login_page_ready(win: &WebviewWindow) -> Result<()> {
+async fn wait_for_login_page_ready(win: &WebviewWindow, expect_login_page: bool) -> Result<()> {
     #[derive(Deserialize)]
     struct ReadyProbe {
         ready: bool,
         cloudflare: bool,
+        #[serde(default)]
+        on_login: bool,
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PAGE_TIMEOUT;
     while Instant::now() < deadline {
         let raw = eval_json_async_impl(win.clone(), LOGIN_PAGE_READY_JS.to_string()).await?;
         let probe: ReadyProbe = serde_json::from_str(&raw).unwrap_or(ReadyProbe {
             ready: false,
             cloudflare: true,
+            on_login: false,
         });
-        if probe.ready && !probe.cloudflare {
-            return Ok(());
+        if !probe.ready || probe.cloudflare {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if expect_login_page && !probe.on_login {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
+        }
+        return Ok(());
     }
-    Err(anyhow!("等待 QRZ.com 登录页加载完成超时"))
+    Err(anyhow!(
+        "等待 QRZ.com 登录页加载完成超时（{} 秒）",
+        PAGE_TIMEOUT.as_secs()
+    ))
 }
 
 /// 打开干净的登录页（带 nonce 查询参数，避免 `navigate` 同 URL 跳过与 `reload` 丢弃验证进度）。
@@ -282,7 +343,7 @@ async fn navigate_login_fresh(win: &WebviewWindow) -> Result<()> {
     let fresh_url = format!("{LOGIN_URL}?_qsl={nonce}");
     let parsed = Url::parse(&fresh_url).with_context(|| format!("无效 URL: {fresh_url}"))?;
     win.navigate(parsed).context("导航至 QRZ.com 登录页失败")?;
-    wait_for_login_page_ready(win).await
+    wait_for_login_page_ready(win, true).await
 }
 
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
@@ -550,11 +611,21 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
         return handle_interactive_challenge(&win);
     }
 
-    let resume_after_user_challenge =
+    let on_login_path = webview_on_qrz_login_path(&win);
+    let challenge_ui_active =
         win.is_visible().unwrap_or(false) || CHALLENGE_UI_SHOWN.load(Ordering::SeqCst);
-    if resume_after_user_challenge {
-        log::debug!("QRZ.com 登录在现有 Webview 页面继续（保留刚完成的人机/2FA 上下文）");
+    let resume_same_login_document = on_login_path && challenge_ui_active;
+
+    if resume_same_login_document {
+        log::debug!("QRZ.com 登录在现有登录页继续（保留刚完成的人机/2FA 上下文）");
+        if CHALLENGE_UI_SHOWN.load(Ordering::SeqCst) && !win.is_visible().unwrap_or(false) {
+            clear_challenge_ui_markers(&win);
+        }
     } else {
+        if challenge_ui_active {
+            clear_challenge_ui_markers(&win);
+            let _ = win.hide();
+        }
         navigate_login_fresh(&win).await?;
     }
     reset_login_flags(&win).await?;
@@ -819,5 +890,18 @@ mod eval_transport_tests {
     fn initial_webview_url_is_not_about_blank() {
         assert!(!super::WEBVIEW_STUB_HTML_URL.starts_with("about:"));
         assert!(super::WEBVIEW_STUB_HTML_URL.starts_with("data:text/html"));
+    }
+
+    #[test]
+    fn eval_runtime_ready_tracks_webview_generation() {
+        assert!(!super::webview_eval_runtime_is_ready(1, u64::MAX));
+        assert!(super::webview_eval_runtime_is_ready(2, 2));
+        assert!(!super::webview_eval_runtime_is_ready(2, 3));
+    }
+
+    #[test]
+    fn login_page_ready_probe_includes_login_path() {
+        assert!(super::LOGIN_PAGE_READY_JS.contains("on_login"));
+        assert!(super::LOGIN_PAGE_READY_JS.contains("/login"));
     }
 }
