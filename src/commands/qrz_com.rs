@@ -3,40 +3,48 @@
 use crate::qrz::{QRZComClient, QrzComAddressInfo};
 use crate::security::{get_credential, save_credential};
 use once_cell::sync::OnceCell;
+use tauri::AppHandle;
 use tokio::sync::Mutex;
 
 /// 全局 QRZ.com 客户端实例
 static QRZ_COM_CLIENT: OnceCell<Mutex<QRZComClient>> = OnceCell::new();
 
-/// 获取或创建 QRZ.com 客户端
-fn get_qrz_com_client() -> Result<&'static Mutex<QRZComClient>, String> {
-    QRZ_COM_CLIENT.get_or_try_init(|| {
-        QRZComClient::new()
-            .map(Mutex::new)
-            .map_err(|e| format!("无法创建 QRZ.com 客户端: {}", e))
-    })
+fn get_qrz_com_client(app: &AppHandle) -> Result<&'static Mutex<QRZComClient>, String> {
+    QRZ_COM_CLIENT.get_or_try_init(|| Ok(Mutex::new(QRZComClient::new(app.clone()))))
+}
+
+async fn load_stored_credentials() -> Result<(String, String), String> {
+    let username = get_credential("qsl-cardhub:qrz.com:username")
+        .map_err(|e| format!("读取用户名失败: {}", e))?
+        .ok_or_else(|| "未配置 QRZ.com 用户名，请在设置中保存凭据".to_string())?;
+
+    let password = get_credential("qsl-cardhub:qrz.com:password")
+        .map_err(|e| format!("读取密码失败: {}", e))?
+        .ok_or_else(|| "未配置 QRZ.com 密码，请在设置中保存凭据".to_string())?;
+
+    Ok((username, password))
 }
 
 /// 保存并登录 QRZ.com
 #[tauri::command]
-pub async fn qrz_com_save_and_login(username: String, password: String) -> Result<String, String> {
-    // 保存用户名到加密存储
+pub async fn qrz_com_save_and_login(
+    app: AppHandle,
+    username: String,
+    password: String,
+) -> Result<String, String> {
     save_credential("qsl-cardhub:qrz.com:username", &username)
         .map_err(|e| format!("保存用户名失败: {}", e))?;
 
-    // 保存密码到加密存储
     save_credential("qsl-cardhub:qrz.com:password", &password)
         .map_err(|e| format!("保存密码失败: {}", e))?;
 
-    // 登录
-    let client = get_qrz_com_client()?;
+    let client = get_qrz_com_client(&app)?;
     let client = client.lock().await;
     client
         .login(&username, &password)
         .await
         .map_err(|e| format!("登录失败: {}", e))?;
 
-    // 保存会话
     client
         .save_session()
         .await
@@ -62,17 +70,12 @@ pub fn qrz_com_load_credentials() -> Result<serde_json::Value, String> {
 
 /// 清除 QRZ.com 凭据
 #[tauri::command]
-pub async fn qrz_com_clear_credentials() -> Result<String, String> {
-    // 清除用户名
+pub async fn qrz_com_clear_credentials(app: AppHandle) -> Result<String, String> {
     let _ = crate::security::delete_credential("qsl-cardhub:qrz.com:username");
-
-    // 清除密码
     let _ = crate::security::delete_credential("qsl-cardhub:qrz.com:password");
-
-    // 清除会话
     let _ = crate::security::delete_credential("qsl-cardhub:qrz.com:session");
 
-    if let Ok(client) = get_qrz_com_client() {
+    if let Ok(client) = get_qrz_com_client(&app) {
         let client = client.lock().await;
         client.clear_session().await;
     }
@@ -82,49 +85,53 @@ pub async fn qrz_com_clear_credentials() -> Result<String, String> {
 
 /// 查询 QRZ.com 呼号地址
 #[tauri::command]
-pub async fn qrz_com_query_callsign(callsign: String) -> Result<Option<QrzComAddressInfo>, String> {
-    let client = get_qrz_com_client()?;
+pub async fn qrz_com_query_callsign(
+    app: AppHandle,
+    callsign: String,
+) -> Result<Option<QrzComAddressInfo>, String> {
+    let (username, password) = load_stored_credentials().await?;
+
+    let client = get_qrz_com_client(&app)?;
     let client = client.lock().await;
 
-    // 检查会话是否有效
     if !client.check_login_status().await {
-        return Err("会话已过期，请重新登录".to_string());
+        log::info!("QRZ.com 会话未就绪，尝试使用已保存凭据登录");
+        client
+            .login(&username, &password)
+            .await
+            .map_err(|e| format!("自动登录失败: {}", e))?;
+        client
+            .save_session()
+            .await
+            .map_err(|e| format!("保存会话失败: {}", e))?;
     }
 
-    // 查询地址
     let html = client
-        .query_callsign(&callsign)
+        .query_callsign_with_credentials(&callsign, &username, &password)
         .await
         .map_err(|e| format!("查询失败: {}", e))?;
 
-    // 解析 HTML
     use crate::qrz::parse_qrz_com_page;
-    parse_qrz_com_page(&html, &callsign)
-        .map_err(|e| format!("解析失败: {}", e))
+    parse_qrz_com_page(&html, &callsign).map_err(|e| format!("解析失败: {}", e))
 }
 
 /// 检查 QRZ.com 登录状态
 #[tauri::command]
-pub async fn qrz_com_check_login_status() -> bool {
+pub async fn qrz_com_check_login_status(app: AppHandle) -> bool {
     log::debug!("前端请求检查 QRZ.com 登录状态");
 
-    if let Ok(client) = get_qrz_com_client() {
+    if let Ok(client) = get_qrz_com_client(&app) {
         let client = client.lock().await;
 
-        // 先检查内存中的会话是否有效
         let is_valid = client.check_login_status().await;
-        log::debug!("QRZ.com 内存中的会话有效性: {}", is_valid);
+        log::debug!("QRZ.com 会话有效性: {}", is_valid);
 
-        // 如果会话无效，尝试从存储恢复
         if !is_valid {
-            log::debug!("尝试从加密存储恢复 QRZ.com 会话...");
-            if let Ok(()) = client.load_session().await {
-                // 成功恢复会话，再次检查有效性
+            log::debug!("尝试从加密存储恢复 QRZ.com 会话元数据...");
+            if client.load_session().await.is_ok() {
                 let restored_valid = client.check_login_status().await;
-                log::info!("QRZ.com 会话恢复成功，有效性: {}", restored_valid);
+                log::info!("QRZ.com 会话元数据恢复，Webview 有效性: {}", restored_valid);
                 return restored_valid;
-            } else {
-                log::debug!("无法从存储恢复 QRZ.com 会话");
             }
         }
 
@@ -137,47 +144,38 @@ pub async fn qrz_com_check_login_status() -> bool {
 
 /// 测试 QRZ.com 连接
 #[tauri::command]
-pub async fn qrz_com_test_connection() -> Result<String, String> {
-    // 从加密存储读取用户名和密码
-    let username = get_credential("qsl-cardhub:qrz.com:username")
-        .map_err(|e| format!("读取用户名失败: {}", e))?
-        .ok_or_else(|| "未找到保存的用户名".to_string())?;
+pub async fn qrz_com_test_connection(app: AppHandle) -> Result<String, String> {
+    let (username, password) = load_stored_credentials().await?;
 
-    let password = get_credential("qsl-cardhub:qrz.com:password")
-        .map_err(|e| format!("读取密码失败: {}", e))?
-        .ok_or_else(|| "未找到保存的密码".to_string())?;
-
-    // 获取客户端
-    let client = get_qrz_com_client()?;
+    let client = get_qrz_com_client(&app)?;
     let client = client.lock().await;
 
-    // 检查会话是否有效，如果无效则重新登录
     if !client.check_login_status().await {
-        log::info!("QRZ.com 会话已过期，使用保存的凭据重新登录");
+        log::info!("QRZ.com 会话未就绪，使用保存的凭据登录");
         client
             .login(&username, &password)
             .await
             .map_err(|e| format!("重新登录失败: {}", e))?;
 
-        // 保存新会话
         client
             .save_session()
             .await
             .map_err(|e| format!("保存会话失败: {}", e))?;
     }
 
-    // 查询测试呼号 BY1CRA
     let test_callsign = "BY1CRA";
     log::info!("正在查询 QRZ.com 测试呼号: {}", test_callsign);
 
-    match client.query_callsign(test_callsign).await {
+    match client
+        .query_callsign_with_credentials(test_callsign, &username, &password)
+        .await
+    {
         Ok(html) => {
-            // 解析 HTML
             use crate::qrz::parse_qrz_com_page;
             match parse_qrz_com_page(&html, test_callsign) {
                 Ok(Some(address_info)) => {
-                    // 格式化地址信息
-                    let mut result = format!("测试成功！查询到呼号 {} 的地址信息：\n", test_callsign);
+                    let mut result =
+                        format!("测试成功！查询到呼号 {} 的地址信息：\n", test_callsign);
                     result.push_str(&format!("呼号: {} (qrz.com)\n", address_info.callsign));
 
                     if let Some(name) = &address_info.name {

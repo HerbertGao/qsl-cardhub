@@ -49,11 +49,11 @@ pub async fn qrz_save_and_login(username: String, password: String) -> Result<St
 /// 加载 QRZ.cn 凭据
 #[tauri::command]
 pub fn qrz_load_credentials() -> Result<serde_json::Value, String> {
-    let username = get_credential("qsl-cardhub:qrz:username")
-        .map_err(|e| format!("加载用户名失败: {}", e))?;
+    let username =
+        get_credential("qsl-cardhub:qrz:username").map_err(|e| format!("加载用户名失败: {}", e))?;
 
-    let password = get_credential("qsl-cardhub:qrz:password")
-        .map_err(|e| format!("加载密码失败: {}", e))?;
+    let password =
+        get_credential("qsl-cardhub:qrz:password").map_err(|e| format!("加载密码失败: {}", e))?;
 
     Ok(serde_json::json!({
         "username": username,
@@ -99,36 +99,17 @@ pub async fn qrz_query_callsign(callsign: String) -> Result<Option<QrzCnAddressI
         .map_err(|e| format!("查询失败: {}", e))
 }
 
-/// 检查 QRZ.cn 登录状态
+/// 检查 QRZ.cn 登录状态（网页查询已停用，始终不可用于在线查询）
 #[tauri::command]
 pub async fn qrz_check_login_status() -> bool {
-    log::debug!("前端请求检查 QRZ.cn 登录状态");
+    log::debug!("QRZ.cn 网页查询已停用，在线查询不可用");
+    false
+}
 
-    if let Ok(client) = get_qrz_cn_client() {
-        let client = client.lock().await;
-
-        // 先检查内存中的会话是否有效
-        let is_valid = client.is_session_valid().await;
-        log::debug!("内存中的会话有效性: {}", is_valid);
-
-        // 如果会话无效，尝试从存储恢复
-        if !is_valid {
-            log::debug!("尝试从加密存储恢复会话...");
-            if let Ok(()) = client.load_session().await {
-                // 成功恢复会话，再次检查有效性
-                let restored_valid = client.is_session_valid().await;
-                log::info!("会话恢复成功，有效性: {}", restored_valid);
-                return restored_valid;
-            } else {
-                log::debug!("无法从存储恢复会话");
-            }
-        }
-
-        is_valid
-    } else {
-        log::error!("无法获取 QRZ 客户端实例");
-        false
-    }
+/// 返回 QRZ.cn 网页查询不可用说明
+#[tauri::command]
+pub fn qrz_cn_unavailable_message() -> String {
+    crate::qrz::qrz_cn_client::QRZ_CN_WEB_UNAVAILABLE_MSG.to_string()
 }
 
 /// 测试 QRZ.cn 连接（从系统获取登录信息后执行查询）
