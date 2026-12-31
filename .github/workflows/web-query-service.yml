@@ -1,11 +1,12 @@
 name: Web Query Service CI
 
 on:
-  # 仅查询端（web_query_service/）改动时触发——改哪端跑哪端的检查，不跑桌面端 Rust 构建
+  # 仅查询端改动时触发（PR 验证；合并进 master 后不重复跑）
   pull_request:
     branches: [master]
     paths:
       - 'web_query_service/**'
+      - '.github/workflows/web-query-service.yml'
 
   # 手动触发
   workflow_dispatch:

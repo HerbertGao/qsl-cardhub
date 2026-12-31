@@ -276,10 +276,15 @@ git push origin master --tags
 
 #### PR 构建（`build.yml`）
 
-向 `master` 提交 PR 时自动触发：
+向 `master` 提交 PR 且改动触及桌面端路径（见 `.github/workflows/build.yml` 的 `paths` 白名单）时自动触发；纯文档、Dependabot、仅 `web_query_service/` 等不触发。合并进 `master` 后不重复跑。
+
 1. **前端质量检查**：TypeScript 类型检查 + ESLint
 2. **类型同步校验**：`cargo test export_bindings --features ts-rs` 后检查 `web/src/types/generated/` 是否有 diff
-3. **多平台构建验证**
+3. **构建验证**：PR 上仅 Windows x64；完整四平台见发版 workflow 或 `workflow_dispatch`
+
+#### 查询端 CI（`web-query-service.yml`）
+
+PR 改动 `web_query_service/**` 或对应 workflow 时触发单测与前端构建；不跑桌面 Tauri 构建。合并进 `master` 后不重复跑。
 
 #### 发布构建（`release.yml`）
 
