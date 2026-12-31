@@ -191,6 +191,11 @@ jobs:
         shell: bash
         run: bash scripts/ci/macos-apple-release.sh write-api-key
 
+      - name: 签名 pdfium dylib（Developer ID）
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: bash scripts/ci/macos-apple-release.sh sign-pdfium-dylibs
+
       - name: 构建 Tauri 应用
         shell: bash
         env:

@@ -8,7 +8,7 @@ set -euo pipefail
 TMP_P12=""
 
 usage() {
-  echo "用法: $0 <validate|import-cert|write-api-key|notarize-staple-dmg|verify-artifacts> [参数...]" >&2
+  echo "用法: $0 <validate|import-cert|write-api-key|sign-pdfium-dylibs|notarize-staple-dmg|verify-artifacts> [参数...]" >&2
   exit 2
 }
 
@@ -152,6 +152,31 @@ cmd_write_api_key() {
   echo "已写入 App Store Connect API 密钥文件路径（非 secret）。"
 }
 
+# tauri.conf.json 将 pdfium 打入 Contents/Resources；Tauri bundler 不会对其中的 dylib 做 Developer ID 签名。
+# 两个架构的 libpdfium 均会打进每个 macOS 包，发版前须在本地对两者签名（不提交已签名的文件）。
+cmd_sign_pdfium_dylibs() {
+  : "${APPLE_SIGNING_IDENTITY:?}"
+
+  unlock_build_keychain
+
+  local -a dylibs=(
+    resources/pdfium/macos-arm64/libpdfium.dylib
+    resources/pdfium/macos-x64/libpdfium.dylib
+  )
+
+  for dylib in "${dylibs[@]}"; do
+    if [ ! -f "$dylib" ]; then
+      echo "::error::未找到 pdfium 库: $dylib" >&2
+      exit 1
+    fi
+    echo "对 pdfium dylib 签名: $dylib"
+    codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dylib"
+    codesign --verify --verbose=2 "$dylib"
+  done
+
+  echo "pdfium dylib Developer ID 签名与校验完成。"
+}
+
 cmd_notarize_staple_dmg() {
   local dmg_path="$1"
   : "${APPLE_SIGNING_IDENTITY:?}"
@@ -209,6 +234,7 @@ main() {
     validate) cmd_validate ;;
     import-cert) cmd_import_cert ;;
     write-api-key) cmd_write_api_key ;;
+    sign-pdfium-dylibs) cmd_sign_pdfium_dylibs ;;
     notarize-staple-dmg)
       [ $# -eq 2 ] || usage
       cmd_notarize_staple_dmg "$2"
