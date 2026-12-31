@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{GrayImage, DynamicImage};
 use pdfium_render::prelude::*;
 use std::io::Cursor;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// 获取当前平台的 pdfium 库目录名
 fn get_platform_dir() -> &'static str {
@@ -58,6 +58,8 @@ fn get_executable_dir() -> Option<std::path::PathBuf> {
 
 /// pdfium-render 0.9+ 的库绑定为进程级单例；仅缓存成功得到的实例，加载失败不缓存以便重试。
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
+/// 串行化首次 bind/new，避免并发双次初始化。
+static PDFIUM_INIT: Mutex<()> = Mutex::new(());
 
 fn pdfium_search_paths() -> Vec<std::path::PathBuf> {
     let platform_dir = get_platform_dir();
@@ -99,18 +101,10 @@ fn pdfium_search_paths() -> Vec<std::path::PathBuf> {
     search_paths
 }
 
-/// 在全局 BINDINGS 已由其它路径初始化后，附着到已有绑定（与 `Pdfium::default` 的复用逻辑一致）
+/// 在全局 BINDINGS 已由其它代码初始化后，附着到已有绑定（不再尝试从其它路径 bind）
 fn pdfium_with_existing_bindings() -> Result<Pdfium, String> {
-    match Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./")) {
-        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
-        Ok(bindings) => Ok(Pdfium::new(bindings)),
-        Err(PdfiumError::LoadLibraryError(_)) => match Pdfium::bind_to_system_library() {
-            Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
-            Ok(bindings) => Ok(Pdfium::new(bindings)),
-            Err(e) => Err(format!("pdfium 库已初始化但无法附着: {e}")),
-        },
-        Err(e) => Err(format!("pdfium 库已初始化但无法附着: {e}")),
-    }
+    // `Pdfium::default()` 在 bind 返回 AlreadyInitialized 时会复用已有 BINDINGS 并增加 ref_count
+    Ok(Pdfium::default())
 }
 
 fn try_initialize_pdfium() -> Result<Pdfium, String> {
@@ -158,13 +152,15 @@ fn get_pdfium() -> Result<&'static Pdfium> {
         return Ok(pdfium);
     }
 
-    let pdfium = try_initialize_pdfium().map_err(anyhow::Error::msg)?;
+    let init_guard = PDFIUM_INIT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("pdfium 初始化锁已中毒"))?;
 
-    if let Some(existing) = PDFIUM.get() {
-        drop(pdfium);
-        return Ok(existing);
+    if let Some(pdfium) = PDFIUM.get() {
+        return Ok(pdfium);
     }
 
+    let pdfium = try_initialize_pdfium().map_err(anyhow::Error::msg)?;
     Ok(PDFIUM.get_or_init(|| pdfium))
 }
 
