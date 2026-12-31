@@ -7,7 +7,7 @@
 ### build.yml - 桌面端构建工作流
 
 **触发条件**：
-- Pull Request 到 master 分支，且改动触及**桌面端路径白名单**（`src/`、`web/`、`Cargo.*`、`tauri.conf.json`、相关资源与桌面 workflow 等；**不**含 `web_query_service/**`、根目录文档、`docs/`、`.github/dependabot.yml` 等）
+- Pull Request 到 master 分支，且改动触及**桌面端路径白名单**（`src/`、`web/`、`Cargo.*`、`tauri.conf.json`、版本同步脚本、相关资源与桌面 workflow 等；**不**含 `web_query_service/**`、根目录文档、`docs/`、`.github/dependabot.yml` 等）
 - 合并进 master **不**触发
 - 手动触发（workflow_dispatch）
 

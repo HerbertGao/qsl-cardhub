@@ -31,6 +31,8 @@ on:
       - '.github/workflows/build.yml'
       - '.github/workflows/reusable-quality-checks.yml'
       - 'scripts/check-tauri-versions.js'
+      - 'scripts/sync-version.js'
+      - 'scripts/sync-version.sh'
 
   # 手动触发
   workflow_dispatch:
