@@ -306,7 +306,7 @@ main() {
     ./scripts/version.sh "$version_arg"
 
     # 获取新版本号
-    local new_version=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+    local new_version=$(sed -n '/^\[package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
 
     echo ""
 

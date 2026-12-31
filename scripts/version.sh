@@ -43,7 +43,7 @@ validate_semver() {
 
 # 从 Cargo.toml 读取版本号
 get_cargo_version() {
-    grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/'
+    sed -n '/^\[package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1
 }
 
 # 更新 Cargo.toml 中的版本号（只更新 [package] 部分的版本）
