@@ -87,9 +87,10 @@ impl QRZComClient {
     /// Webview 登录并更新会话标记
     pub async fn login(&self, username: &str, password: &str) -> Result<()> {
         log::info!("正在通过 Webview 登录 QRZ.com（用户：{}）", username);
-        qrz_com_webview::webview_login(&self.app, username, password)
-            .await
-            .context("QRZ.com Webview 登录失败")?;
+        if let Err(e) = qrz_com_webview::webview_login(&self.app, username, password).await {
+            log::error!("QRZ.com Webview 登录未完成: {:#}", e);
+            return Err(e);
+        }
 
         let mut session = self.session.lock().await;
         session.mark_logged_in();
