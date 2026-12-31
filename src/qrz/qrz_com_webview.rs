@@ -17,6 +17,10 @@ const LOGOUT_URL: &str = "https://www.qrz.com/logout";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TITLE_RESULT_PREFIX: &str = "__QSL_QRZ_COM__:";
+/// WebKit 等对 `document.title` 长度限制严格；超出后 URI 会被截断导致 JSON 解析失败。
+const EVAL_TITLE_URI_MAX: usize = 480;
+/// 从 sessionStorage 分片读回时单片原始字符数（须为 title 内 JSON 包装后仍低于 `EVAL_TITLE_URI_MAX`）。
+const EVAL_BLOB_SLICE_CHARS: usize = 200;
 const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
 
 static DOC_TITLE_RESULT: OnceCell<Arc<Mutex<Option<String>>>> = OnceCell::new();
@@ -119,7 +123,25 @@ enum EvalDecodeError {
     Other(anyhow::Error),
 }
 
-fn decode_eval_title(encoded_title: &str, expected_seq: u64) -> Result<String, EvalDecodeError> {
+fn payload_data_as_json_string(payload: &EvalPayload) -> String {
+    if payload.data.is_string() {
+        return payload.data.as_str().unwrap_or("").to_string();
+    }
+    payload.data.to_string()
+}
+
+pub(crate) fn eval_payload_exceeds_title_limit(encoded_len: usize) -> bool {
+    encoded_len > EVAL_TITLE_URI_MAX
+}
+
+pub(crate) fn blob_chunk_count(total_len: usize, chunk_size: usize) -> usize {
+    total_len.div_ceil(chunk_size)
+}
+
+fn decode_eval_payload(
+    encoded_title: &str,
+    expected_seq: u64,
+) -> Result<EvalPayload, EvalDecodeError> {
     let encoded = encoded_title
         .strip_prefix(TITLE_RESULT_PREFIX)
         .ok_or_else(|| EvalDecodeError::Other(anyhow!("无效的 Webview 结果标题")))?;
@@ -130,10 +152,62 @@ fn decode_eval_title(encoded_title: &str, expected_seq: u64) -> Result<String, E
     if payload.seq != expected_seq {
         return Err(EvalDecodeError::StaleSequence);
     }
-    if payload.data.is_string() {
-        return Ok(payload.data.as_str().unwrap_or("").to_string());
+    Ok(payload)
+}
+
+fn fetch_blob_payload(
+    win: &WebviewWindow,
+    expected_seq: u64,
+    store_key: &str,
+    encoded_len: usize,
+) -> Result<String, EvalDecodeError> {
+    let mut encoded = String::with_capacity(encoded_len);
+    let mut offset = 0usize;
+    while offset < encoded_len {
+        let end = (offset + EVAL_BLOB_SLICE_CHARS).min(encoded_len);
+        let expr = format!(
+            "(() => sessionStorage.getItem({store_key:?})?.substring({offset}, {end}) ?? '')()"
+        );
+        let chunk = eval_json_blocking(win, &expr).map_err(EvalDecodeError::Other)?;
+        if chunk.len() != end - offset {
+            return Err(EvalDecodeError::Other(anyhow!(
+                "读取 Webview 大块结果不完整（期望 {} 字节，得到 {}）",
+                end - offset,
+                chunk.len()
+            )));
+        }
+        encoded.push_str(&chunk);
+        offset = end;
     }
-    Ok(payload.data.to_string())
+    let _ = win.eval(format!(
+        "try {{ sessionStorage.removeItem({store_key:?}); }} catch (e) {{}}"
+    ));
+
+    let decoded = urlencoding::decode(&encoded)
+        .map_err(|e| EvalDecodeError::Other(anyhow!("解码 Webview 大块结果失败: {}", e)))?;
+    let payload: EvalPayload = serde_json::from_str(&decoded)
+        .map_err(|e| EvalDecodeError::Other(anyhow!("解析 Webview 大块结果 JSON 失败: {}", e)))?;
+    if payload.seq != expected_seq {
+        return Err(EvalDecodeError::StaleSequence);
+    }
+    Ok(payload_data_as_json_string(&payload))
+}
+
+fn materialize_eval_result(
+    win: &WebviewWindow,
+    payload: EvalPayload,
+    expected_seq: u64,
+) -> Result<String, EvalDecodeError> {
+    if let Some(store_key) = payload.data.get("qsl_blob_key").and_then(|v| v.as_str()) {
+        let encoded_len = payload
+            .data
+            .get("len")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| EvalDecodeError::Other(anyhow!("缺少 Webview 大块结果长度")))?
+            as usize;
+        return fetch_blob_payload(win, expected_seq, store_key, encoded_len);
+    }
+    Ok(payload_data_as_json_string(&payload))
 }
 
 fn js_string(value: &str) -> String {
@@ -153,16 +227,36 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
         r#"try {{
   const v = ({expression});
   const seq = {expected_seq};
+  const prefix = {prefix:?};
+  const maxLen = {max_len};
   document.title = 'QRZ.com';
-  const payload = encodeURIComponent(JSON.stringify({{ seq, data: v }}));
-  document.title = {prefix:?} + payload;
+  const json = JSON.stringify({{ seq, data: v }});
+  const encoded = encodeURIComponent(json);
+  if (encoded.length <= maxLen) {{
+    document.title = prefix + encoded;
+  }} else {{
+    const storeKey = 'qsl_qrz_blob_' + seq;
+    try {{
+      sessionStorage.setItem(storeKey, encoded);
+      const meta = encodeURIComponent(
+        JSON.stringify({{ seq, data: {{ qsl_blob_key: storeKey, len: encoded.length }} }})
+      );
+      document.title = prefix + meta;
+    }} catch (storeErr) {{
+      const errPayload = encodeURIComponent(
+        JSON.stringify({{ seq, data: {{ error: 'blob_store_failed:' + String(storeErr) }} }})
+      );
+      document.title = prefix + errPayload;
+    }}
+  }}
 }} catch (e) {{
   const seq = {expected_seq};
   document.title = 'QRZ.com';
   const payload = encodeURIComponent(JSON.stringify({{ seq, data: {{ error: String(e) }} }}));
   document.title = {prefix:?} + payload;
 }}"#,
-        prefix = TITLE_RESULT_PREFIX
+        prefix = TITLE_RESULT_PREFIX,
+        max_len = EVAL_TITLE_URI_MAX
     );
     win.eval(script).context("Webview eval 失败")?;
 
@@ -171,7 +265,9 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
         let title = slot.lock().ok().and_then(|g| g.clone());
         if let Some(encoded_title) = title {
             if encoded_title.starts_with(TITLE_RESULT_PREFIX) {
-                match decode_eval_title(&encoded_title, expected_seq) {
+                match decode_eval_payload(&encoded_title, expected_seq)
+                    .and_then(|payload| materialize_eval_result(win, payload, expected_seq))
+                {
                     Ok(decoded) => {
                         if let Ok(mut guard) = slot.lock() {
                             *guard = None;
@@ -769,5 +865,49 @@ mod login_step_tests {
             script.contains("if (userSent || passSent)"),
             "仅在本轮已提交呼号或密码后才匹配登录失败文案"
         );
+    }
+}
+
+#[cfg(test)]
+mod eval_transport_tests {
+    use super::{
+        EVAL_BLOB_SLICE_CHARS, EVAL_TITLE_URI_MAX, blob_chunk_count,
+        eval_payload_exceeds_title_limit,
+    };
+
+    #[test]
+    fn large_html_probe_payload_should_use_blob_transport() {
+        let huge_html = "<div>".to_string() + &"x".repeat(50_000) + "</div>";
+        let inner = serde_json::json!({ "ok": true, "html": huge_html });
+        let wrapper = serde_json::json!({ "seq": 42u64, "data": inner });
+        let wrapper_json = wrapper.to_string();
+        let encoded = urlencoding::encode(wrapper_json.as_str());
+        assert!(
+            eval_payload_exceeds_title_limit(encoded.len()),
+            "呼号页 HTML 编码后应超过 title 安全长度"
+        );
+        assert!(
+            blob_chunk_count(encoded.len(), EVAL_BLOB_SLICE_CHARS) > 1,
+            "应分多片从 sessionStorage 读回"
+        );
+    }
+
+    #[test]
+    fn small_probe_payload_fits_title_channel() {
+        let inner = serde_json::json!({ "pending": "loading" });
+        let wrapper = serde_json::json!({ "seq": 1u64, "data": inner });
+        let wrapper_json = wrapper.to_string();
+        let encoded = urlencoding::encode(wrapper_json.as_str());
+        assert!(
+            !eval_payload_exceeds_title_limit(encoded.len()),
+            "小结果应仍能走单次 title 回传"
+        );
+        assert_eq!(blob_chunk_count(encoded.len(), EVAL_BLOB_SLICE_CHARS), 1);
+    }
+
+    #[test]
+    fn eval_transport_constants_are_conservative() {
+        assert!(EVAL_TITLE_URI_MAX >= 200);
+        assert!(EVAL_BLOB_SLICE_CHARS < EVAL_TITLE_URI_MAX);
     }
 }
