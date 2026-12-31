@@ -113,7 +113,7 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
           cache-dependency-path: web/pnpm-lock.yaml
 
@@ -121,7 +121,6 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -129,6 +128,17 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: 缓存 Tauri CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/bin/cargo-tauri.exe
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-tauri-cli-${{ hashFiles('.github/tauri-cli-version') }}
 
       - name: 安装前端依赖
         working-directory: web
@@ -145,15 +155,18 @@ jobs:
           TOML
 
       - name: 安装 Tauri CLI
-        run: cargo install tauri-cli --version "^2.0" --locked --force
+        shell: bash
+        run: |
+          TAURI_CLI_VERSION=$(tr -d '[:space:]' < .github/tauri-cli-version)
+          if cargo tauri --version >/dev/null 2>&1; then
+            cargo tauri --version
+          else
+            rm -f ~/.cargo/bin/cargo-tauri ~/.cargo/bin/cargo-tauri.exe
+            cargo install tauri-cli --version "${TAURI_CLI_VERSION}" --locked
+          fi
 
       - name: 构建 Tauri 应用
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 30
-          max_attempts: 3
-          retry_wait_seconds: 10
-          command: cargo tauri build --target ${{ matrix.target }}
+        run: cargo tauri build --target ${{ matrix.target }}
 
       - name: 准备产物 (macOS)
         if: startsWith(matrix.platform, 'macos')

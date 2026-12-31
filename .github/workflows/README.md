@@ -11,7 +11,8 @@
 - 手动触发（workflow_dispatch）
 
 **功能**：
-- 在 macOS (ARM64 + x64)、Windows (x64 + ARM64) 平台并行构建桌面端（Rust/Tauri）
+- **Pull Request**：仅在 Windows x64 上构建桌面端（减轻 CI，覆盖最常用平台）
+- **手动触发（workflow_dispatch）**：在 macOS (ARM64 + x64)、Windows (x64 + ARM64) 四平台并行构建
 - 上传构建产物到 GitHub Artifacts
 - 用于桌面端 PR 验证和测试
 
@@ -110,36 +111,37 @@ git push origin v0.4.0
 - Runner: `macos-latest` (M1/M2/M3 芯片)
 - Target: `aarch64-apple-darwin`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 
 ### macOS x64 (Intel)
 - Runner: `macos-15-intel` (macOS 15 Sequoia, Intel 芯片)
 - Target: `x86_64-apple-darwin`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 - 注：已从 macos-13 升级，避免使用已弃用的 runner
 
 ### Windows x64
 - Runner: `windows-latest`
 - Target: `x86_64-pc-windows-msvc`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 
 ### Windows ARM64
 - Runner: `windows-11-arm` (Public Preview)
 - Target: `aarch64-pc-windows-msvc`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 - 注：自 2025-04-14 起对公共仓库免费开放
 
 ## 缓存策略
 
 为了加快构建速度，工作流使用了以下缓存：
 
-- **Cargo 缓存**（桌面端）：`~/.cargo`, `target/`
+- **Cargo 缓存**（桌面端）：`~/.cargo/registry`、`target/`（不含 `~/.cargo/bin`，避免与 CLI 缓存冲突）
+- **Tauri CLI 缓存**：`cargo-tauri` / `cargo-tauri.exe` 及 registry；缓存键含 `runner.os` + `runner.arch`；版本钉在 `.github/tauri-cli-version`，改文件即失效
 - **pnpm 缓存**：经 `actions/setup-node` 的 `cache: pnpm` + `cache-dependency-path` 指向对应 `pnpm-lock.yaml`（桌面端 `web/pnpm-lock.yaml`、查询端 `web_query_service/pnpm-lock.yaml`）。本仓用 pnpm、非 npm。
 
-缓存键基于 lockfile 的哈希值，依赖更新时会自动失效。
+Cargo 缓存键基于 `Cargo.lock` 哈希；Tauri CLI 缓存键基于 `tauri-cli-version` 文件哈希。
 
 ## 故障排查
 

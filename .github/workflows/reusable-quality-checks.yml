@@ -24,13 +24,17 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: 安装依赖
         working-directory: web
         run: pnpm install --frozen-lockfile
+
+      - name: Tauri 主次版本一致性
+        working-directory: web
+        run: pnpm run check:tauri-versions
 
       - name: TypeScript 类型检查
         working-directory: web
