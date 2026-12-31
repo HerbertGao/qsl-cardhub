@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow};
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,9 @@ const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
 
 static DOC_TITLE_RESULT: OnceCell<Arc<Mutex<Option<String>>>> = OnceCell::new();
 static EVAL_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CHALLENGE_UI_SHOWN: AtomicBool = AtomicBool::new(false);
+
+const OTP_INPUT_SELECTOR: &str = r#"input[autocomplete="one-time-code"], input[name="2fcode"], input[name*="2fcode" i], input[id*="2fcode" i], input[name*="otp" i], input[name*="2fa" i]"#;
 
 fn doc_title_slot() -> Arc<Mutex<Option<String>>> {
     DOC_TITLE_RESULT
@@ -91,7 +94,13 @@ pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
     if let Ok(mut guard) = doc_title_slot().lock() {
         *guard = None;
     }
+    CHALLENGE_UI_SHOWN.store(false, Ordering::SeqCst);
     Ok(())
+}
+
+fn clear_challenge_ui_markers(win: &WebviewWindow) {
+    CHALLENGE_UI_SHOWN.store(false, Ordering::SeqCst);
+    let _ = win.eval(r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#);
 }
 
 #[derive(Debug)]
@@ -182,32 +191,34 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
         .context("eval 任务中断")?
 }
 
-const INTERACTIVE_CHALLENGE_PROBE_JS: &str = r#"
-(() => {
-  const awaitingFlag = sessionStorage.getItem('qsl_qrz_awaiting_user') === '1';
-  if (!awaitingFlag) {
-    return { awaiting_user: false };
-  }
+fn active_user_challenge_probe_js() -> String {
+    format!(
+        r#"
+(() => {{
   const bodyText = (document.body && document.body.innerText) || '';
   const visible = (el) => !!(el && !el.disabled && el.offsetParent !== null);
+  const turnstileResp = document.querySelector('input[name="cf-turnstile-response"]');
+  const turnstileWidget = document.querySelector('.cf-turnstile, #challenge-form');
+  const emptyTurnstile = turnstileResp && String(turnstileResp.value || '') === '';
   const interactiveCaptcha = !!(
-    visible(document.querySelector('.cf-turnstile, #challenge-form'))
+    (visible(turnstileWidget) || emptyTurnstile)
     && /verify you are human|complete the security check/i.test(bodyText)
   );
-  const otpInput = document.querySelector(
-    'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]'
-  );
-  const needs2fa = visible(otpInput);
-  return { awaiting_user: interactiveCaptcha || needs2fa };
-})()
-"#;
+  const otpInput = document.querySelector({otp_selector});
+  return {{ awaiting_user: interactiveCaptcha || visible(otpInput) }};
+}})()
+"#,
+        otp_selector =
+            serde_json::to_string(OTP_INPUT_SELECTOR).unwrap_or_else(|_| "\"\"".to_string())
+    )
+}
 
 async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
     #[derive(Deserialize)]
     struct AwaitingProbe {
         awaiting_user: bool,
     }
-    let raw = eval_json_async(win.clone(), INTERACTIVE_CHALLENGE_PROBE_JS.to_string()).await?;
+    let raw = eval_json_async(win.clone(), active_user_challenge_probe_js()).await?;
     let probe: AwaitingProbe = serde_json::from_str(&raw).unwrap_or(AwaitingProbe {
         awaiting_user: false,
     });
@@ -220,12 +231,11 @@ async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
         return Ok(());
     }
 
-    if win.is_visible().unwrap_or(false) {
+    if win.is_visible().unwrap_or(false) || CHALLENGE_UI_SHOWN.load(Ordering::SeqCst) {
         if page_awaiting_user_interaction(win).await? {
             return handle_interactive_challenge(win);
         }
-        let _ =
-            win.eval(r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#);
+        clear_challenge_ui_markers(win);
         let _ = win.hide();
     }
 
@@ -326,6 +336,8 @@ fn probe_callsign_page_js() -> &'static str {
 }
 
 fn login_step_js(username_json: &str, password_json: &str) -> String {
+    let otp_selector =
+        serde_json::to_string(OTP_INPUT_SELECTOR).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"
 (() => {{
@@ -336,19 +348,18 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     if (/just a moment|checking your browser/i.test(bodyText)) {{
       return {{ status: 'cloudflare' }};
     }}
-    const otpInput = document.querySelector(
-      'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]'
-    );
-    if (
-      otpInput && !otpInput.disabled && otpInput.offsetParent !== null
-      && (location.pathname.includes('/login') || sessionStorage.getItem('qsl_qrz_awaiting_user') === '1')
-    ) {{
+    const visible = (el) => !!(el && !el.disabled && el.offsetParent !== null);
+    const otpInput = document.querySelector({otp_selector});
+    if (visible(otpInput)) {{
       return {{ status: 'needs_user', needs_user: true }};
     }}
-  const interactiveCaptcha = !!(
-    document.querySelector('.cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]')
-    && /verify you are human|complete the security check/i.test(bodyText)
-  );
+    const turnstileResp = document.querySelector('input[name="cf-turnstile-response"]');
+    const turnstileWidget = document.querySelector('.cf-turnstile, #challenge-form');
+    const emptyTurnstile = turnstileResp && String(turnstileResp.value || '') === '';
+    const interactiveCaptcha = !!(
+      (visible(turnstileWidget) || emptyTurnstile)
+      && /verify you are human|complete the security check/i.test(bodyText)
+    );
     if (interactiveCaptcha) return {{ status: 'captcha', captcha: true }};
 
     if (document.cookie.includes('xf_session=') && !location.pathname.includes('/login')) {{
@@ -398,12 +409,14 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     return {{ status: 'error' }};
   }}
 }})()
-"#
+"#,
+        otp_selector = otp_selector
     )
 }
 
 fn handle_interactive_challenge(win: &WebviewWindow) -> Result<()> {
     log::warn!("QRZ.com 需要人工完成验证，正在显示 Webview");
+    CHALLENGE_UI_SHOWN.store(true, Ordering::SeqCst);
     let _ =
         win.eval(r#"try { sessionStorage.setItem('qsl_qrz_awaiting_user', '1'); } catch (e) {}"#);
     let _ = win.show();
@@ -483,9 +496,7 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
         }
         if step.status == "logged_in" {
             log::info!("QRZ.com Webview 登录成功");
-            let _ = win.eval(
-                r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#,
-            );
+            clear_challenge_ui_markers(&win);
             let _ = win.hide();
             return Ok(());
         }
@@ -555,6 +566,7 @@ async fn webview_fetch_db_page_with_attempt(
         Err(e) => return Err(e),
     };
 
+    clear_challenge_ui_markers(&win);
     let _ = win.hide();
     Ok(html)
 }
