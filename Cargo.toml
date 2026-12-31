@@ -50,7 +50,7 @@ log = "0.4"
 env_logger = "0.11"
 
 # 系统目录
-dirs = "6.0"
+dirs = "7.0"
 
 # 图像处理（PNG 生成）
 image = "0.25"
