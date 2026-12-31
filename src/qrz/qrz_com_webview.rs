@@ -37,6 +37,12 @@ struct ProbeResult {
 }
 
 #[derive(Debug, Deserialize)]
+struct EvalPayload {
+    seq: u64,
+    data: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
 struct LoginStepResult {
     status: String,
     captcha: Option<bool>,
@@ -76,15 +82,28 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
 
 /// 清除 Webview Cookie / 站点数据（清除凭据时调用）。
 pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
-    if let Some(win) = app.get_webview_window(WEBVIEW_LABEL) {
-        win.clear_all_browsing_data()
-            .context("清除 QRZ.com Webview 浏览数据失败")?;
-        let _ = win.hide();
-    }
+    let win = ensure_hidden_webview(app)?;
+    win.clear_all_browsing_data()
+        .context("清除 QRZ.com Webview 浏览数据失败")?;
+    let _ = win.hide();
     if let Ok(mut guard) = doc_title_slot().lock() {
         *guard = None;
     }
     Ok(())
+}
+
+fn decode_eval_title(encoded_title: &str) -> Result<String> {
+    let encoded = encoded_title
+        .strip_prefix(TITLE_RESULT_PREFIX)
+        .ok_or_else(|| anyhow!("无效的 Webview 结果标题"))?;
+    let decoded =
+        urlencoding::decode(encoded).map_err(|e| anyhow!("解码 Webview 结果失败: {}", e))?;
+    let payload: EvalPayload = serde_json::from_str(&decoded)
+        .map_err(|e| anyhow!("解析 Webview 结果 JSON 失败: {}", e))?;
+    if payload.data.is_string() {
+        return Ok(payload.data.as_str().unwrap_or("").to_string());
+    }
+    Ok(payload.data.to_string())
 }
 
 fn js_string(value: &str) -> String {
@@ -102,9 +121,15 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
     let script = format!(
         r#"try {{
   const v = ({expression});
-  document.title = {prefix:?} + encodeURIComponent(JSON.stringify(v));
+  const seq = (window.__qsl_qrz_eval_seq = (window.__qsl_qrz_eval_seq || 0) + 1);
+  document.title = 'QRZ.com';
+  const payload = encodeURIComponent(JSON.stringify({{ seq, data: v }}));
+  document.title = {prefix:?} + payload;
 }} catch (e) {{
-  document.title = {prefix:?} + encodeURIComponent(JSON.stringify({{ error: String(e) }}));
+  const seq = (window.__qsl_qrz_eval_seq = (window.__qsl_qrz_eval_seq || 0) + 1);
+  document.title = 'QRZ.com';
+  const payload = encodeURIComponent(JSON.stringify({{ seq, data: {{ error: String(e) }} }}));
+  document.title = {prefix:?} + payload;
 }}"#,
         prefix = TITLE_RESULT_PREFIX
     );
@@ -114,14 +139,13 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
     while Instant::now() < deadline {
         let title = slot.lock().ok().and_then(|g| g.clone());
         if let Some(encoded_title) = title {
-            if let Some(encoded) = encoded_title.strip_prefix(TITLE_RESULT_PREFIX) {
-                let decoded = urlencoding::decode(encoded)
-                    .map_err(|e| anyhow!("解码 Webview 结果失败: {}", e))?;
+            if encoded_title.starts_with(TITLE_RESULT_PREFIX) {
+                let decoded = decode_eval_title(&encoded_title)?;
                 if let Ok(mut guard) = slot.lock() {
                     *guard = None;
                 }
                 let _ = win.set_title("QRZ.com");
-                return Ok(decoded.into_owned());
+                return Ok(decoded);
             }
         }
         thread::sleep(Duration::from_millis(80));
@@ -136,15 +160,46 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
 }
 
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
-    let current = win.url().ok().map(|u| u.to_string());
-    if win.is_visible().unwrap_or(false) && current.as_deref() != Some(url) {
-        log::debug!("跳过导航（Webview 已对用户可见）: {}", url);
+    let parsed = Url::parse(url).with_context(|| format!("无效 URL: {}", url))?;
+    if win.url().ok().as_ref() == Some(&parsed) {
         return Ok(());
     }
-    let parsed = Url::parse(url).with_context(|| format!("无效 URL: {}", url))?;
     win.navigate(parsed).context("Webview 导航失败")?;
     tokio::time::sleep(Duration::from_millis(800)).await;
     Ok(())
+}
+
+const SESSION_PROBE_JS: &str = r#"
+(() => ({
+  logged_in: document.cookie.includes('xf_session=') && location.hostname.includes('qrz.com')
+}))()
+"#;
+
+/// 不跳转登录页，仅在当前 Webview 上下文中探测是否仍有 QRZ 会话 Cookie。
+pub async fn webview_has_active_session(app: &AppHandle) -> Result<bool> {
+    let win = ensure_hidden_webview(app)?;
+    if win.is_visible().unwrap_or(false) {
+        // 用户可能正在当前页完成验证，仅就地探测 Cookie。
+    } else {
+        let on_qrz = win
+            .url()
+            .ok()
+            .map(|u| u.host_str().map(|h| h.contains("qrz.com")).unwrap_or(false))
+            .unwrap_or(false);
+        if !on_qrz {
+            navigate(&win, BASE_URL).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    let raw = eval_json_async(win, SESSION_PROBE_JS.to_string()).await?;
+    #[derive(Deserialize)]
+    struct SessionProbe {
+        logged_in: bool,
+    }
+    let probe: SessionProbe =
+        serde_json::from_str(&raw).unwrap_or(SessionProbe { logged_in: false });
+    Ok(probe.logged_in)
 }
 
 async fn reset_login_flags(win: &WebviewWindow) -> Result<()> {
@@ -180,6 +235,21 @@ fn probe_callsign_page_js() -> &'static str {
 
     if (location.pathname.includes('/login') || /log in to qrz/i.test(bodyText)) {
       return { pending: 'login' };
+    }
+
+    if (location.pathname.match(/^\\/db\\//i) && document.readyState === 'complete') {
+      const errHeading = document.querySelector(
+        '#content h2, main h1, .blockMessage, .errorPanel'
+      );
+      if (
+        errHeading
+        && /callsign.*not found|not found in database|does not exist|invalid callsign/i.test(
+          errHeading.innerText || ''
+        )
+      ) {
+        const html = document.documentElement.outerHTML;
+        return { ok: true, html: html.substring(0, 800000) };
+      }
     }
 
     return { pending: 'loading' };

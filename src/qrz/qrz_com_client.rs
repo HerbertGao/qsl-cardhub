@@ -118,8 +118,27 @@ impl QRZComClient {
     }
 
     pub async fn check_login_status(&self) -> bool {
-        let session = self.session.lock().await;
-        session.is_valid()
+        {
+            let session = self.session.lock().await;
+            if session.is_valid() {
+                return true;
+            }
+        }
+
+        match qrz_com_webview::webview_has_active_session(&self.app).await {
+            Ok(true) => {
+                let mut session = self.session.lock().await;
+                session.mark_logged_in();
+                drop(session);
+                let _ = self.save_session().await;
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                log::debug!("QRZ.com Webview 会话探测失败: {}", e);
+                false
+            }
+        }
     }
 
     pub async fn clear_session(&self) {
