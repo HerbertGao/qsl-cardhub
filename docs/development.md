@@ -18,7 +18,7 @@
 | 依赖 | 最低版本 | 安装方式 |
 |------|---------|---------|
 | Rust | 1.85+ (Edition 2024) | [rustup.rs](https://rustup.rs/) |
-| Node.js | 18+ | [nvm](https://github.com/nvm-sh/nvm) |
+| Node.js | 22+ | [nvm](https://github.com/nvm-sh/nvm)（仅本地开发构建，非桌面运行时依赖） |
 | pnpm | 9+ | `npm install -g pnpm` |
 | Tauri CLI | 2.x | `cargo install tauri-cli` |
 
@@ -299,7 +299,7 @@ git push origin master --tags
 
 | 依赖 | 版本 | 安装方式 |
 |------|------|---------|
-| Node.js | 18+ | [nvm](https://github.com/nvm-sh/nvm) |
+| Node.js | 22+ | [nvm](https://github.com/nvm-sh/nvm)（仅本地开发构建，非桌面运行时依赖） |
 | pnpm | 9+ | `npm install -g pnpm` |
 | Wrangler | 4+ | 项目 devDependency，无需全局安装 |
 

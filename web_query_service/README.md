@@ -41,7 +41,7 @@
 
 ## 前置条件
 
-- Node.js 18+
+- Node.js 22+
 - pnpm 8+
 - [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/)
 

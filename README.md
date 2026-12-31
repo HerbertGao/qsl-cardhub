@@ -51,7 +51,7 @@
 ### 开发环境
 
 ```bash
-# 前置要求：Rust 1.70+、Node.js 18+、pnpm
+# 前置要求：Rust 1.85+、Node.js 22+、pnpm（仅本地构建前端/查询服务；桌面安装包用户无需 Node）
 
 # 安装依赖
 cargo build && cd web && pnpm install && cd ..

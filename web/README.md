@@ -143,4 +143,4 @@ A:
 - Vue: 3.4+
 - Element Plus: 2.5+
 - Vite: 5.0+
-- Node.js: 20+
+- Node.js: 22+

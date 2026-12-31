@@ -110,26 +110,26 @@ git push origin v0.4.0
 - Runner: `macos-latest` (M1/M2/M3 芯片)
 - Target: `aarch64-apple-darwin`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 
 ### macOS x64 (Intel)
 - Runner: `macos-15-intel` (macOS 15 Sequoia, Intel 芯片)
 - Target: `x86_64-apple-darwin`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 - 注：已从 macos-13 升级，避免使用已弃用的 runner
 
 ### Windows x64
 - Runner: `windows-latest`
 - Target: `x86_64-pc-windows-msvc`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 
 ### Windows ARM64
 - Runner: `windows-11-arm` (Public Preview)
 - Target: `aarch64-pc-windows-msvc`
 - Rust: 最新稳定版
-- Node.js: 20.x
+- Node.js: 22.x
 - 注：自 2025-04-14 起对公共仓库免费开放
 
 ## 缓存策略

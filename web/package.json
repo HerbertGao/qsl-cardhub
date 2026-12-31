@@ -47,10 +47,10 @@
   },
   "pnpm": {
     "overrides": {
-      "cross-spawn": "^7.1.0",
+      "cross-spawn": "^8.0.0",
       "rollup": "^4.71.1",
       "minimatch@3": "^3.1.3",
-      "minimatch@9": "^9.0.7",
+      "minimatch@9": "^11.0.8",
       "minimatch@10": "^11.0.8",
       "brace-expansion@1": "^1.1.12",
       "brace-expansion@2": "^2.1.8",

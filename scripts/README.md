@@ -26,7 +26,7 @@
 - macOS: `dist/qsl-cardhub-v{version}-macos-universal.dmg`
 
 **前置要求**：
-- Node.js 18+
+- Node.js 22+
 - npm
 - Rust 1.70+
 - cargo
@@ -93,7 +93,7 @@
 - Windows ARM64: `dist\qsl-cardhub-v{version}-windows-arm64.msi`
 
 **前置要求**：
-- Node.js 18+
+- Node.js 22+
 - npm
 - Rust 1.70+
 - cargo
@@ -453,7 +453,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 1. 检查错误日志
 2. 验证依赖版本：
    ```bash
-   node --version  # 应为 18+
+   node --version  # 应为 22+
    npm --version
    rustc --version  # 应为 1.70+
    ```
