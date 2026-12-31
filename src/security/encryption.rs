@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use aes_gcm::{
-    aead::{rand_core::RngCore, Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
 use pbkdf2::pbkdf2_hmac;
@@ -124,8 +124,8 @@ impl EncryptedFileStorage {
         // 生成随机盐值和 nonce
         let mut salt = vec![0u8; 32];
         let mut nonce_bytes = vec![0u8; 12];
-        OsRng.fill_bytes(&mut salt);
-        OsRng.fill_bytes(&mut nonce_bytes);
+        getrandom::fill(&mut salt).context("无法生成随机盐")?;
+        getrandom::fill(&mut nonce_bytes).context("无法生成随机 nonce")?;
 
         // 派生加密密钥
         let key = self.derive_key(&salt);
@@ -134,11 +134,12 @@ impl EncryptedFileStorage {
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| anyhow::anyhow!("无法创建加密器: {}", e))?;
 
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::try_from(nonce_bytes.as_slice())
+            .map_err(|_| anyhow::anyhow!("nonce 长度无效"))?;
 
         // 加密数据
         let ciphertext = cipher
-            .encrypt(nonce, value.as_bytes())
+            .encrypt(&nonce, value.as_bytes())
             .map_err(|e| anyhow::anyhow!("加密失败: {}", e))?;
 
         Ok(EncryptedEntry {
@@ -157,11 +158,12 @@ impl EncryptedFileStorage {
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| anyhow::anyhow!("无法创建解密器: {}", e))?;
 
-        let nonce = Nonce::from_slice(&entry.nonce);
+        let nonce = Nonce::try_from(entry.nonce.as_slice())
+            .map_err(|_| anyhow::anyhow!("nonce 长度无效"))?;
 
         // 解密数据
         let plaintext = cipher
-            .decrypt(nonce, entry.ciphertext.as_ref())
+            .decrypt(&nonce, entry.ciphertext.as_ref())
             .map_err(|e| anyhow::anyhow!("解密失败: {}", e))?;
 
         String::from_utf8(plaintext)
@@ -241,6 +243,49 @@ mod tests {
         let decrypted = storage.decrypt(&encrypted)?;
 
         assert_eq!(original, decrypted);
+        Ok(())
+    }
+
+    /// 固定 PBKDF2 + AES-256-GCM 参数下，aes-gcm 0.11 须能解开与 0.10 相同格式的密文。
+    /// 下列十六进制密文由升级前的算法参数（100k 迭代、12 字节 nonce、AES-GCM 默认 tag）生成。
+    #[test]
+    fn test_decrypt_precomputed_legacy_ciphertext() -> Result<()> {
+        const MACHINE_ID: &str = "qsl-aes-gcm-compat-fixture";
+        const EXPECTED_PLAINTEXT: &str = "legacy_credential_value_v010";
+        const CIPHERTEXT_HEX: &str =
+            "70f183ddf4cda181642bac7b26f343e93ecf653842f12a3df509be45aa79d601a61c892a7e4405156dc0df93";
+
+        let salt = vec![0x42u8; 32];
+        let nonce_bytes = vec![
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let ciphertext: Vec<u8> = (0..CIPHERTEXT_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&CIPHERTEXT_HEX[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .context("解析测试密文")?;
+
+        let entry = EncryptedEntry {
+            salt: salt.clone(),
+            nonce: nonce_bytes.clone(),
+            ciphertext,
+        };
+
+        let mut key = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(MACHINE_ID.as_bytes(), &salt, 100_000, &mut key);
+
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| anyhow::anyhow!("无法创建解密器: {}", e))?;
+        let nonce = Nonce::try_from(entry.nonce.as_slice())
+            .map_err(|_| anyhow::anyhow!("nonce 长度无效"))?;
+        let plaintext = cipher
+            .decrypt(&nonce, entry.ciphertext.as_ref())
+            .map_err(|e| anyhow::anyhow!("解密失败: {}", e))?;
+
+        assert_eq!(
+            String::from_utf8(plaintext)?,
+            EXPECTED_PLAINTEXT,
+        );
         Ok(())
     }
 }
