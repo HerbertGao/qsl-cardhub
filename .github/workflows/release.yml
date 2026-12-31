@@ -96,6 +96,16 @@ jobs:
       ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
       ALIYUN_OSS_ENDPOINT: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
       ALIYUN_OSS_BUCKET_NAME: ${{ secrets.ALIYUN_OSS_BUCKET_NAME }}
+      # macOS Developer ID 签名与公证（仅 macOS 矩阵步骤使用；Windows 作业忽略空值）
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
 
     steps:
       - name: 检出代码
@@ -166,8 +176,41 @@ jobs:
             cargo install tauri-cli --version "${TAURI_CLI_VERSION}" --locked
           fi
 
+      - name: 校验 macOS 发版 Apple 凭据
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: bash scripts/ci/macos-apple-release.sh validate
+
+      - name: 导入 macOS Developer ID 证书
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: bash scripts/ci/macos-apple-release.sh import-cert
+
+      - name: 准备公证 API 密钥文件
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: bash scripts/ci/macos-apple-release.sh write-api-key
+
       - name: 构建 Tauri 应用
-        run: cargo tauri build --target ${{ matrix.target }}
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+        run: |
+          BUILD_ARGS=(--target "${{ matrix.target }}")
+          if [[ "${{ matrix.platform }}" == macos-* ]]; then
+            # 仅发版 macOS 启用 Developer ID；PR / build.yml 不注入此配置
+            MACOS_SIGN_CONFIG='{"bundle":{"macOS":{"signingIdentity":"Developer ID Application: HAO BO GAO (7D7486BA97)"}}}'
+            BUILD_ARGS+=(--config "$MACOS_SIGN_CONFIG")
+          fi
+          cargo tauri build "${BUILD_ARGS[@]}"
+
+      - name: 校验 macOS 签名与公证订书
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: |
+          DMG_PATH=$(find ${{ matrix.bundle_path }}/dmg -name "*.dmg" | head -n 1)
+          bash scripts/ci/macos-apple-release.sh verify-artifacts "${{ matrix.bundle_path }}" "$DMG_PATH"
 
       - name: 准备产物 (macOS)
         if: startsWith(matrix.platform, 'macos')
