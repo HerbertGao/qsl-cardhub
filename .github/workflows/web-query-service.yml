@@ -33,7 +33,7 @@ jobs:
       # pnpm 版本对齐 web_query_service/package.json 的 packageManager（pnpm@10.28.2 = 生成 pnpm-lock.yaml
       # 的版本），与 --frozen-lockfile 一致、避免版本错配。仓根无 package.json，故必须显式给 version。
       - name: 安装 pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
