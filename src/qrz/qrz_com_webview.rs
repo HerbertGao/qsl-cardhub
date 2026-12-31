@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, anyhow};
 use once_cell::sync::OnceCell;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ const TITLE_RESULT_PREFIX: &str = "__QSL_QRZ_COM__:";
 const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
 
 static DOC_TITLE_RESULT: OnceCell<Arc<Mutex<Option<String>>>> = OnceCell::new();
+static EVAL_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn doc_title_slot() -> Arc<Mutex<Option<String>>> {
     DOC_TITLE_RESULT
@@ -92,14 +94,23 @@ pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-fn decode_eval_title(encoded_title: &str) -> Result<String> {
+#[derive(Debug)]
+enum EvalDecodeError {
+    StaleSequence,
+    Other(anyhow::Error),
+}
+
+fn decode_eval_title(encoded_title: &str, expected_seq: u64) -> Result<String, EvalDecodeError> {
     let encoded = encoded_title
         .strip_prefix(TITLE_RESULT_PREFIX)
-        .ok_or_else(|| anyhow!("无效的 Webview 结果标题"))?;
-    let decoded =
-        urlencoding::decode(encoded).map_err(|e| anyhow!("解码 Webview 结果失败: {}", e))?;
+        .ok_or_else(|| EvalDecodeError::Other(anyhow!("无效的 Webview 结果标题")))?;
+    let decoded = urlencoding::decode(encoded)
+        .map_err(|e| EvalDecodeError::Other(anyhow!("解码 Webview 结果失败: {}", e)))?;
     let payload: EvalPayload = serde_json::from_str(&decoded)
-        .map_err(|e| anyhow!("解析 Webview 结果 JSON 失败: {}", e))?;
+        .map_err(|e| EvalDecodeError::Other(anyhow!("解析 Webview 结果 JSON 失败: {}", e)))?;
+    if payload.seq != expected_seq {
+        return Err(EvalDecodeError::StaleSequence);
+    }
     if payload.data.is_string() {
         return Ok(payload.data.as_str().unwrap_or("").to_string());
     }
@@ -116,17 +127,18 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
     if let Ok(mut guard) = slot.lock() {
         *guard = None;
     }
+    let expected_seq = EVAL_SEQ_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = win.set_title("QRZ.com");
 
     let script = format!(
         r#"try {{
   const v = ({expression});
-  const seq = (window.__qsl_qrz_eval_seq = (window.__qsl_qrz_eval_seq || 0) + 1);
+  const seq = {expected_seq};
   document.title = 'QRZ.com';
   const payload = encodeURIComponent(JSON.stringify({{ seq, data: v }}));
   document.title = {prefix:?} + payload;
 }} catch (e) {{
-  const seq = (window.__qsl_qrz_eval_seq = (window.__qsl_qrz_eval_seq || 0) + 1);
+  const seq = {expected_seq};
   document.title = 'QRZ.com';
   const payload = encodeURIComponent(JSON.stringify({{ seq, data: {{ error: String(e) }} }}));
   document.title = {prefix:?} + payload;
@@ -140,12 +152,21 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
         let title = slot.lock().ok().and_then(|g| g.clone());
         if let Some(encoded_title) = title {
             if encoded_title.starts_with(TITLE_RESULT_PREFIX) {
-                let decoded = decode_eval_title(&encoded_title)?;
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = None;
+                match decode_eval_title(&encoded_title, expected_seq) {
+                    Ok(decoded) => {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = None;
+                        }
+                        let _ = win.set_title("QRZ.com");
+                        return Ok(decoded);
+                    }
+                    Err(EvalDecodeError::StaleSequence) => {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = None;
+                        }
+                    }
+                    Err(EvalDecodeError::Other(e)) => return Err(e),
                 }
-                let _ = win.set_title("QRZ.com");
-                return Ok(decoded);
             }
         }
         thread::sleep(Duration::from_millis(80));
@@ -159,11 +180,46 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
         .context("eval 任务中断")?
 }
 
+const INTERACTIVE_CHALLENGE_PROBE_JS: &str = r#"
+(() => {
+  const bodyText = (document.body && document.body.innerText) || '';
+  const interactiveCaptcha = !!(
+    document.querySelector('.cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]')
+    && /verify you are human|complete the security check/i.test(bodyText)
+  );
+  const needs2fa = !!(
+    /two.factor|2fa|authenticator|verification code|验证码/i.test(bodyText)
+    || document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')
+  );
+  return { awaiting_user: interactiveCaptcha || needs2fa };
+})()
+"#;
+
+async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct AwaitingProbe {
+        awaiting_user: bool,
+    }
+    let raw = eval_json_async(win.clone(), INTERACTIVE_CHALLENGE_PROBE_JS.to_string()).await?;
+    let probe: AwaitingProbe = serde_json::from_str(&raw).unwrap_or(AwaitingProbe {
+        awaiting_user: false,
+    });
+    Ok(probe.awaiting_user)
+}
+
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
     let parsed = Url::parse(url).with_context(|| format!("无效 URL: {}", url))?;
     if win.url().ok().as_ref() == Some(&parsed) {
         return Ok(());
     }
+
+    if win.is_visible().unwrap_or(false) {
+        if page_awaiting_user_interaction(win).await? {
+            return handle_interactive_challenge(win);
+        }
+        let _ = win.hide();
+    }
+
     win.navigate(parsed).context("Webview 导航失败")?;
     tokio::time::sleep(Duration::from_millis(800)).await;
     Ok(())
@@ -237,7 +293,7 @@ fn probe_callsign_page_js() -> &'static str {
       return { pending: 'login' };
     }
 
-    if (location.pathname.match(/^\\/db\\//i) && document.readyState === 'complete') {
+    if (location.pathname.startsWith('/db/') && document.readyState === 'complete') {
       const errHeading = document.querySelector(
         '#content h2, main h1, .blockMessage, .errorPanel'
       );
