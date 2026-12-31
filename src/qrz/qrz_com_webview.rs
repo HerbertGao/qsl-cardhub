@@ -1,7 +1,9 @@
 //! QRZ.com 隐藏 Webview 抓取：绕过 Cloudflare，在真实浏览器上下文中登录与查询。
 
 use anyhow::{Context, Result, anyhow};
+use once_cell::sync::OnceCell;
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -10,17 +12,27 @@ pub const WEBVIEW_LABEL: &str = "qrz_com_hidden";
 
 const BASE_URL: &str = "https://www.qrz.com";
 const LOGIN_URL: &str = "https://www.qrz.com/login";
+const LOGOUT_URL: &str = "https://www.qrz.com/logout";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TITLE_RESULT_PREFIX: &str = "__QSL_QRZ_COM__:";
+const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
+
+static DOC_TITLE_RESULT: OnceCell<Arc<Mutex<Option<String>>>> = OnceCell::new();
+
+fn doc_title_slot() -> Arc<Mutex<Option<String>>> {
+    DOC_TITLE_RESULT
+        .get_or_init(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
 
 #[derive(Debug, Deserialize)]
 struct ProbeResult {
     ok: Option<bool>,
     html: Option<String>,
-    not_found: Option<bool>,
     pending: Option<String>,
     captcha: Option<bool>,
+    needs_user: Option<bool>,
     login_failed: Option<bool>,
 }
 
@@ -28,6 +40,7 @@ struct ProbeResult {
 struct LoginStepResult {
     status: String,
     captcha: Option<bool>,
+    needs_user: Option<bool>,
 }
 
 /// 确保隐藏 Webview 存在（Cookie 由系统 WebView 持久化，同一 label 复用会话）。
@@ -36,6 +49,7 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
         return Ok(win);
     }
 
+    let title_slot = doc_title_slot();
     let win = WebviewWindowBuilder::new(
         app,
         WEBVIEW_LABEL,
@@ -47,18 +61,44 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
     .visible(false)
     .skip_taskbar(true)
     .inner_size(1024.0, 768.0)
+    .on_document_title_changed(move |_win, title| {
+        if title.starts_with(TITLE_RESULT_PREFIX) {
+            if let Ok(mut guard) = title_slot.lock() {
+                *guard = Some(title);
+            }
+        }
+    })
     .build()
     .context("无法创建 QRZ.com 隐藏 Webview")?;
 
     Ok(win)
 }
 
+/// 清除 Webview Cookie / 站点数据（清除凭据时调用）。
+pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
+    if let Some(win) = app.get_webview_window(WEBVIEW_LABEL) {
+        win.clear_all_browsing_data()
+            .context("清除 QRZ.com Webview 浏览数据失败")?;
+        let _ = win.hide();
+    }
+    if let Ok(mut guard) = doc_title_slot().lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
 fn js_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// 通过临时改写 `document.title` 取回 JSON（Tauri 2.9 `eval` 无返回值回调）。
+/// 通过 `document.title` + `on_document_title_changed` 取回 JSON。
 fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
+    let slot = doc_title_slot();
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
+    let _ = win.set_title("QRZ.com");
+
     let script = format!(
         r#"try {{
   const v = ({expression});
@@ -72,11 +112,17 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        let title = win.title().unwrap_or_default();
-        if let Some(encoded) = title.strip_prefix(TITLE_RESULT_PREFIX) {
-            let decoded = urlencoding::decode(encoded)
-                .map_err(|e| anyhow!("解码 Webview 结果失败: {}", e))?;
-            return Ok(decoded.into_owned());
+        let title = slot.lock().ok().and_then(|g| g.clone());
+        if let Some(encoded_title) = title {
+            if let Some(encoded) = encoded_title.strip_prefix(TITLE_RESULT_PREFIX) {
+                let decoded = urlencoding::decode(encoded)
+                    .map_err(|e| anyhow!("解码 Webview 结果失败: {}", e))?;
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = None;
+                }
+                let _ = win.set_title("QRZ.com");
+                return Ok(decoded.into_owned());
+            }
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -90,9 +136,25 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
 }
 
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
+    let current = win.url().ok().map(|u| u.to_string());
+    if win.is_visible().unwrap_or(false) && current.as_deref() != Some(url) {
+        log::debug!("跳过导航（Webview 已对用户可见）: {}", url);
+        return Ok(());
+    }
     let parsed = Url::parse(url).with_context(|| format!("无效 URL: {}", url))?;
     win.navigate(parsed).context("Webview 导航失败")?;
     tokio::time::sleep(Duration::from_millis(800)).await;
+    Ok(())
+}
+
+async fn reset_login_flags(win: &WebviewWindow) -> Result<()> {
+    win.eval(
+        r#"try {
+  sessionStorage.removeItem('qsl_qrz_user_sent');
+  sessionStorage.removeItem('qsl_qrz_pass_sent');
+} catch (e) {}"#,
+    )
+    .context("重置登录状态失败")?;
     Ok(())
 }
 
@@ -101,9 +163,14 @@ fn probe_callsign_page_js() -> &'static str {
 (() => {
   try {
     const bodyText = (document.body && document.body.innerText) || '';
-    const hasCaptcha = !!(document.querySelector('#challenge-form, .cf-turnstile, iframe[src*="challenges.cloudflare"], input[name="cf-turnstile-response"]')
-      || /verify you are human|just a moment|checking your browser|enable javascript and cookies/i.test(bodyText));
-    if (hasCaptcha) return { captcha: true };
+    if (/just a moment|checking your browser/i.test(bodyText)) {
+      return { pending: 'cloudflare' };
+    }
+    const interactiveCaptcha = !!(
+      document.querySelector('.cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]')
+      && /verify you are human|complete the security check/i.test(bodyText)
+    );
+    if (interactiveCaptcha) return { captcha: true };
 
     const callsignEl = document.querySelector('span.csignm.hamcall, span.hamcall.csignm');
     if (callsignEl && callsignEl.textContent.trim()) {
@@ -111,21 +178,13 @@ fn probe_callsign_page_js() -> &'static str {
       return { ok: true, html: html.substring(0, 800000) };
     }
 
-    if (/not found|does not exist|no results/i.test(bodyText)) {
-      return { not_found: true };
-    }
-
     if (location.pathname.includes('/login') || /log in to qrz/i.test(bodyText)) {
       return { pending: 'login' };
     }
 
-    if (/just a moment|checking your browser/i.test(bodyText)) {
-      return { pending: 'cloudflare' };
-    }
-
     return { pending: 'loading' };
   } catch (e) {
-    return { pending: 'error', login_failed: true };
+    return { pending: 'error' };
   }
 })()
 "#
@@ -139,18 +198,34 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     const user = {username_json};
     const pass = {password_json};
     const bodyText = (document.body && document.body.innerText) || '';
-    const hasCaptcha = !!(document.querySelector('#challenge-form, .cf-turnstile, iframe[src*="challenges.cloudflare"], input[name="cf-turnstile-response"]')
-      || /verify you are human|complete the security check/i.test(bodyText));
-    if (hasCaptcha) return {{ status: 'captcha', captcha: true }};
+    if (/just a moment|checking your browser/i.test(bodyText)) {{
+      return {{ status: 'cloudflare' }};
+    }}
+    if (
+      /two.factor|2fa|authenticator|verification code|验证码/i.test(bodyText)
+      || document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')
+    ) {{
+      return {{ status: 'needs_user', needs_user: true }};
+    }}
+  const interactiveCaptcha = !!(
+    document.querySelector('.cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]')
+    && /verify you are human|complete the security check/i.test(bodyText)
+  );
+    if (interactiveCaptcha) return {{ status: 'captcha', captcha: true }};
+
+    if (document.cookie.includes('xf_session=') && !location.pathname.includes('/login')) {{
+      return {{ status: 'logged_in' }};
+    }}
 
     const passInput = document.querySelector('input[type="password"]:not([disabled])');
-    if (passInput) {{
+    if (passInput && sessionStorage.getItem('qsl_qrz_pass_sent') !== '1') {{
       passInput.focus();
       passInput.value = pass;
       passInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
       passInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
       const submit = document.querySelector('button[type="submit"], input[type="submit"], button.login, form button');
       if (submit) {{
+        sessionStorage.setItem('qsl_qrz_pass_sent', '1');
         submit.click();
         return {{ status: 'password_submitted' }};
       }}
@@ -158,9 +233,9 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     }}
 
     const userInput = document.querySelector(
-      'input[name="username"], input[name="callsign"], input#username, input[type="email"], input[type="text"]'
+      'input[name="username"], input[name="callsign"], input#username, input[type="email"]'
     );
-    if (userInput) {{
+    if (userInput && sessionStorage.getItem('qsl_qrz_user_sent') !== '1') {{
       userInput.focus();
       userInput.value = user;
       userInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
@@ -169,14 +244,15 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
       const nextBtn = buttons.find(b => /next|continue|下一步/i.test((b.innerText || '').trim()));
       const submit = nextBtn || document.querySelector('button[type="submit"], input[type="submit"]');
       if (submit) {{
+        sessionStorage.setItem('qsl_qrz_user_sent', '1');
         submit.click();
         return {{ status: 'username_submitted' }};
       }}
       return {{ status: 'username_ready' }};
     }}
 
-    if (/incorrect|invalid|failed|错误|失败/i.test(bodyText)) {{
-      return {{ status: 'login_failed', login_failed: true }};
+    if (/incorrect|invalid credentials|login failed|错误|失败/i.test(bodyText)) {{
+      return {{ status: 'login_failed' }};
     }}
 
     return {{ status: 'waiting' }};
@@ -188,20 +264,13 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     )
 }
 
-fn logged_in_probe_js() -> &'static str {
-    r#"
-(() => {
-  try {
-    const onLogin = location.pathname.includes('/login');
-    if (onLogin) return { logged_in: false };
-    if (document.cookie.includes('xf_session=')) return { logged_in: true };
-    if (document.querySelector('a[href*="/my/"], .p-navgroup--member')) return { logged_in: true };
-    return { logged_in: false };
-  } catch (e) {
-    return { logged_in: false };
-  }
-})()
-"#
+fn handle_interactive_challenge(win: &WebviewWindow) -> Result<()> {
+    log::warn!("QRZ.com 需要人工完成验证，正在显示 Webview");
+    let _ = win.show();
+    let _ = win.set_focus();
+    Err(anyhow!(
+        "QRZ.com 需要人机验证或两步验证。请在弹出的浏览器窗口中完成验证后，回到本应用重试查询。"
+    ))
 }
 
 async fn wait_for_probe<F>(win: WebviewWindow, mut on_probe: F) -> Result<ProbeResult>
@@ -221,9 +290,9 @@ where
         let probe: ProbeResult = serde_json::from_str(&raw).unwrap_or(ProbeResult {
             ok: None,
             html: None,
-            not_found: None,
             pending: Some("parse_error".to_string()),
             captcha: None,
+            needs_user: None,
             login_failed: None,
         });
 
@@ -235,77 +304,54 @@ where
     }
 }
 
-fn handle_captcha(win: &WebviewWindow) -> Result<()> {
-    log::warn!("QRZ.com 需要人机验证或两步验证，正在显示 Webview 供用户操作");
-    let _ = win.show();
-    let _ = win.set_focus();
-    Err(anyhow!(
-        "QRZ.com 需要人机验证或两步验证。请在弹出的浏览器窗口中完成验证后，回到本应用重试查询。"
-    ))
-}
-
 /// 在隐藏 Webview 中完成多步登录（凭据仅注入到 Webview JS，不写入日志）。
 pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> Result<()> {
     let win = ensure_hidden_webview(app)?;
     navigate(&win, LOGIN_URL).await?;
+    reset_login_flags(&win).await?;
 
     let user_js = js_string(username);
     let pass_js = js_string(password);
     let login_js = login_step_js(&user_js, &pass_js);
 
     let started = Instant::now();
+    let mut cooldown_until = Instant::now();
     loop {
         if started.elapsed() > PAGE_TIMEOUT {
             return Err(anyhow!("QRZ.com 登录超时"));
+        }
+        if Instant::now() < cooldown_until {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
         }
 
         let raw = eval_json_async(win.clone(), login_js.clone()).await?;
         let step: LoginStepResult = serde_json::from_str(&raw).unwrap_or(LoginStepResult {
             status: "waiting".to_string(),
             captcha: None,
+            needs_user: None,
         });
 
         if step.captcha == Some(true) || step.status == "captcha" {
-            return handle_captcha(&win);
+            return handle_interactive_challenge(&win);
         }
-
+        if step.needs_user == Some(true) || step.status == "needs_user" {
+            return handle_interactive_challenge(&win);
+        }
         if step.status == "login_failed" {
             return Err(anyhow!("QRZ.com 登录失败，请检查呼号与密码是否正确"));
         }
-
-        let logged_raw = eval_json_async(win.clone(), logged_in_probe_js().to_string()).await?;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&logged_raw) {
-            if v.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
-                log::info!("QRZ.com Webview 登录成功");
-                let _ = win.hide();
-                return Ok(());
-            }
+        if step.status == "logged_in" {
+            log::info!("QRZ.com Webview 登录成功");
+            let _ = win.hide();
+            return Ok(());
         }
-
-        if step.status == "password_submitted" {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        if step.status == "username_submitted" || step.status == "password_submitted" {
+            cooldown_until = Instant::now() + Duration::from_secs(2);
         }
 
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-}
-
-/// 检查 Webview 内是否已登录（基于 Cookie / DOM，非 xf_session 文件）。
-pub async fn webview_check_logged_in(app: &AppHandle) -> bool {
-    let Ok(win) = ensure_hidden_webview(app) else {
-        return false;
-    };
-    if navigate(&win, BASE_URL).await.is_err() {
-        return false;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let Ok(raw) = eval_json_async(win, logged_in_probe_js().to_string()).await else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("logged_in").and_then(|x| x.as_bool()))
-        .unwrap_or(false)
 }
 
 /// 抓取 `/db/<callsign>` 页面 HTML；必要时自动登录。
@@ -315,25 +361,30 @@ pub async fn webview_fetch_db_page(
     username: &str,
     password: &str,
 ) -> Result<String> {
+    webview_fetch_db_page_with_attempt(app, callsign, username, password, 0).await
+}
+
+async fn webview_fetch_db_page_with_attempt(
+    app: &AppHandle,
+    callsign: &str,
+    username: &str,
+    password: &str,
+    attempt: u8,
+) -> Result<String> {
+    if attempt >= MAX_LOGIN_FETCH_ATTEMPTS {
+        return Err(anyhow!(
+            "QRZ.com 查询失败：登录后仍无法打开呼号页面，请稍后重试"
+        ));
+    }
+
     let win = ensure_hidden_webview(app)?;
     let url = format!("{}/db/{}", BASE_URL, urlencoding::encode(callsign));
-
     navigate(&win, &url).await?;
 
     let win_probe = win.clone();
     let result = wait_for_probe(win_probe, |probe| {
-        if probe.captcha == Some(true) {
-            return handle_captcha(&win).map(|_| None);
-        }
-        if probe.not_found == Some(true) {
-            return Ok(Some(ProbeResult {
-                ok: Some(false),
-                html: None,
-                not_found: Some(true),
-                pending: None,
-                captcha: None,
-                login_failed: None,
-            }));
+        if probe.captcha == Some(true) || probe.needs_user == Some(true) {
+            return handle_interactive_challenge(&win).map(|_| None);
         }
         if probe.ok == Some(true) {
             return Ok(Some(probe));
@@ -346,17 +397,30 @@ pub async fn webview_fetch_db_page(
     .await;
 
     let html = match result {
-        Ok(probe) if probe.not_found == Some(true) => {
-            return Err(anyhow!("呼号未找到"));
-        }
         Ok(probe) => probe.html.ok_or_else(|| anyhow!("页面 HTML 为空"))?,
         Err(e) if e.to_string() == "NEED_LOGIN" => {
             webview_login(app, username, password).await?;
-            return Box::pin(webview_fetch_db_page(app, callsign, username, password)).await;
+            return Box::pin(webview_fetch_db_page_with_attempt(
+                app,
+                callsign,
+                username,
+                password,
+                attempt + 1,
+            ))
+            .await;
         }
         Err(e) => return Err(e),
     };
 
     let _ = win.hide();
     Ok(html)
+}
+
+/// 尝试注销并清除站点数据（供换账号前可选调用）。
+pub async fn webview_logout(app: &AppHandle) -> Result<()> {
+    if let Some(win) = app.get_webview_window(WEBVIEW_LABEL) {
+        let _ = navigate(&win, LOGOUT_URL).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    webview_clear_browsing_data(app)
 }

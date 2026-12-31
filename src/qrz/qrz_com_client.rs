@@ -119,24 +119,16 @@ impl QRZComClient {
 
     pub async fn check_login_status(&self) -> bool {
         let session = self.session.lock().await;
-        if session.is_valid() {
-            return true;
-        }
-        drop(session);
-
-        if qrz_com_webview::webview_check_logged_in(&self.app).await {
-            let mut session = self.session.lock().await;
-            session.mark_logged_in();
-            true
-        } else {
-            false
-        }
+        session.is_valid()
     }
 
     pub async fn clear_session(&self) {
         let mut session = self.session.lock().await;
         session.clear();
-        log::info!("QRZ.com 会话元数据已清除（Webview Cookie 由系统 WebView 管理）");
+        if let Err(e) = qrz_com_webview::webview_clear_browsing_data(&self.app) {
+            log::warn!("清除 QRZ.com Webview 浏览数据失败: {}", e);
+        }
+        log::info!("QRZ.com 会话与 Webview 浏览数据已清除");
     }
 
     pub async fn save_session(&self) -> Result<()> {
