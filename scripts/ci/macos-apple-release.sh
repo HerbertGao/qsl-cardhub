@@ -33,6 +33,12 @@ api_partial() {
   $any && ! $all
 }
 
+unlock_build_keychain() {
+  : "${KEYCHAIN_PASSWORD:?}"
+  security default-keychain -s build.keychain
+  security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+}
+
 run_notarytool_submit() {
   local artifact="$1"
   shift
@@ -112,8 +118,9 @@ cmd_import_cert() {
 
   security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
   security default-keychain -s build.keychain
-  security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-  security set-keychain-settings -t 3600 -u build.keychain
+  unlock_build_keychain
+  # 发版作业含编译与公证，禁用超时自动上锁（默认 3600s 会导致构建后 DMG 签名找不到私钥）
+  security set-keychain-settings -t 0 build.keychain
   security import "$p12" -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
 
@@ -144,6 +151,8 @@ cmd_write_api_key() {
 cmd_notarize_staple_dmg() {
   local dmg_path="$1"
   : "${APPLE_SIGNING_IDENTITY:?}"
+
+  unlock_build_keychain
 
   if [ ! -f "$dmg_path" ]; then
     echo "::error::未找到 DMG: $dmg_path" >&2
