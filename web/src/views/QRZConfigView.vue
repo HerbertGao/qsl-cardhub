@@ -3,9 +3,29 @@
     <h1>QRZ.cn 配置</h1>
 
     <el-card shadow="hover">
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 16px"
+      >
+        <template #title>
+          网页查询已停用
+        </template>
+        <p style="margin: 0; line-height: 1.6">
+          QRZ·中国（qrz.cn）已迁移至微信小程序，官网
+          <a
+            href="https://www.qrz.cn/"
+            target="_blank"
+            rel="noopener noreferrer"
+          >https://www.qrz.cn/</a>
+          不再提供网页呼号查询。本应用仍会<strong>保留并导出</strong>您本地已缓存的 qrz.cn 地址；在线刷新请使用微信小程序或手动录入。
+        </p>
+      </el-alert>
+
       <div style="margin-bottom: 20px">
         <p style="color: #909399; font-size: 14px; margin: 0">
-          配置 QRZ.cn 登录凭据，用于查询呼号地址信息。凭据将加密保存到本地加密文件。
+          下列登录与测试功能已关闭。您仍可在「清除凭据」中删除本机保存的旧账号信息。
         </p>
       </div>
 
@@ -76,7 +96,7 @@
           <el-button
             type="primary"
             :loading="loading"
-            :disabled="!form.username || !form.password"
+            disabled
             @click="handleSaveAndLogin"
           >
             <el-icon v-if="!loading">
@@ -100,7 +120,7 @@
           <el-button
             plain
             :loading="testing"
-            :disabled="!isLoggedIn"
+            disabled
             @click="handleTestConnection"
           >
             <el-icon v-if="!testing">
@@ -110,9 +130,9 @@
           </el-button>
         </el-form-item>
 
-        <el-form-item label="登录状态">
-          <el-tag :type="isLoggedIn ? 'success' : 'info'">
-            {{ isLoggedIn ? '已登录' : '未登录' }}
+        <el-form-item label="在线查询">
+          <el-tag type="info">
+            不可用（微信小程序）
           </el-tag>
         </el-form-item>
       </el-form>

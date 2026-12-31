@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "qrz-com-webview",
+  "description": "QRZ.com 隐藏 Webview 窗口权限",
+  "windows": ["qrz_com_hidden", "main"],
+  "permissions": [
+    "core:webview:allow-create-webview-window",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-title",
+    "core:window:allow-center",
+    "core:window:allow-set-size"
+  ]
+}

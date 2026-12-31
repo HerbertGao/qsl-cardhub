@@ -39,8 +39,8 @@ use commands::{
         update_project_cmd,
     },
     qrz_cn::{
-        qrz_check_login_status, qrz_clear_credentials, qrz_load_credentials, qrz_query_callsign,
-        qrz_save_and_login, qrz_test_connection,
+        qrz_check_login_status, qrz_clear_credentials, qrz_cn_unavailable_message,
+        qrz_load_credentials, qrz_query_callsign, qrz_save_and_login, qrz_test_connection,
     },
     qrz_com::{
         qrz_com_check_login_status, qrz_com_clear_credentials, qrz_com_load_credentials,
@@ -185,6 +185,7 @@ fn main() {
             qrz_clear_credentials,
             qrz_query_callsign,
             qrz_check_login_status,
+            qrz_cn_unavailable_message,
             qrz_test_connection,
             // QRZ.com 集成
             qrz_com_save_and_login,
