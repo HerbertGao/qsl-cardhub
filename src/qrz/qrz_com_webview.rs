@@ -17,8 +17,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// 单次 `eval_with_callback` 等待上限（大 HTML 一次回传，不走分片）。
 const EVAL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
+/// 避免 `about:blank` 首屏未 commit 时 wry 丢弃 `eval_with_callback`（macOS/Linux）。
+const WEBVIEW_STUB_HTML_URL: &str = "data:text/html;charset=utf-8,<!DOCTYPE%20html><html><head><title>QRZ</title></head><body></body></html>";
 
 static EVAL_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+static WEBVIEW_EVAL_CALLBACK_READY: AtomicBool = AtomicBool::new(false);
 static CHALLENGE_UI_SHOWN: AtomicBool = AtomicBool::new(false);
 
 const OTP_INPUT_SELECTOR: &str = r#"input[autocomplete="one-time-code"], input[name="2fcode"], input[name*="2fcode" i], input[id*="2fcode" i], input[name*="otp" i], input[name*="2fa" i]"#;
@@ -66,7 +69,8 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
         app,
         WEBVIEW_LABEL,
         WebviewUrl::External(
-            tauri::Url::parse("about:blank").map_err(|e| anyhow!("无效的空页面 URL: {}", e))?,
+            tauri::Url::parse(WEBVIEW_STUB_HTML_URL)
+                .map_err(|e| anyhow!("无效 Webview 初始 URL: {}", e))?,
         ),
     )
     .title("QRZ.com")
@@ -86,6 +90,7 @@ pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
         .context("清除 QRZ.com Webview 浏览数据失败")?;
     let _ = win.hide();
     CHALLENGE_UI_SHOWN.store(false, Ordering::SeqCst);
+    WEBVIEW_EVAL_CALLBACK_READY.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -136,7 +141,39 @@ fn js_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// wry 在 WebView 首次 navigation commit 之前会把 eval 入队且**不带** completion handler。
+/// 须先完成一次可 commit 的导航并探测回调，再执行正式 `eval_with_callback`。
+async fn ensure_webview_eval_runtime(win: &WebviewWindow) -> Result<()> {
+    if WEBVIEW_EVAL_CALLBACK_READY.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let current_url = win
+        .url()
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    if current_url.is_empty() || current_url == "about:blank" {
+        let parsed = Url::parse(WEBVIEW_STUB_HTML_URL).context("无效 Webview 预热 URL")?;
+        win.navigate(parsed).context("Webview 预热导航失败")?;
+    }
+    // 首屏 commit 前不可用 completion handler；用固定等待触发 navigation commit（见 wry pending_scripts）。
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    eval_json_async_impl(win.clone(), "({ qsl_warmup: true })".to_string())
+        .await
+        .context("Webview eval 回调预热失败")?;
+
+    WEBVIEW_EVAL_CALLBACK_READY.store(true, Ordering::SeqCst);
+    log::debug!("QRZ.com Webview eval_with_callback 运行时已就绪");
+    Ok(())
+}
+
 async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<String> {
+    ensure_webview_eval_runtime(&win).await?;
+    eval_json_async_impl(win, expression).await
+}
+
+async fn eval_json_async_impl(win: WebviewWindow, expression: String) -> Result<String> {
     let expected_seq = EVAL_SEQ_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
     let script = build_eval_callback_script(&expression, expected_seq);
 
@@ -151,11 +188,7 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
 
     let deadline = Instant::now() + EVAL_CALLBACK_TIMEOUT;
     let result_json = loop {
-        if let Some(json) = result_slot
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-        {
+        if let Some(json) = result_slot.lock().ok().and_then(|mut guard| guard.take()) {
             break json;
         }
         if Instant::now() >= deadline {
@@ -219,7 +252,7 @@ async fn wait_for_login_page_ready(win: &WebviewWindow) -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        let raw = eval_json_async(win.clone(), LOGIN_PAGE_READY_JS.to_string()).await?;
+        let raw = eval_json_async_impl(win.clone(), LOGIN_PAGE_READY_JS.to_string()).await?;
         let probe: ReadyProbe = serde_json::from_str(&raw).unwrap_or(ReadyProbe {
             ready: false,
             cloudflare: true,
@@ -780,5 +813,11 @@ mod eval_transport_tests {
         let json = r#"{"seq":1,"data":{"pending":"loading"}}"#;
         let err = parse_eval_callback_json(json, 2).unwrap_err();
         assert!(err.to_string().contains("序列号不匹配"));
+    }
+
+    #[test]
+    fn initial_webview_url_is_not_about_blank() {
+        assert!(!super::WEBVIEW_STUB_HTML_URL.starts_with("about:"));
+        assert!(super::WEBVIEW_STUB_HTML_URL.starts_with("data:text/html"));
     }
 }
