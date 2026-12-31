@@ -11,7 +11,7 @@
 - 手动触发（workflow_dispatch）
 
 **功能**：
-- **Pull Request**：仅在 macOS ARM64 上构建桌面端（减轻 CI）
+- **Pull Request**：仅在 Windows x64 上构建桌面端（减轻 CI，覆盖最常用平台）
 - **手动触发（workflow_dispatch）**：在 macOS (ARM64 + x64)、Windows (x64 + ARM64) 四平台并行构建
 - 上传构建产物到 GitHub Artifacts
 - 用于桌面端 PR 验证和测试

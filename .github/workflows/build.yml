@@ -4,7 +4,7 @@ on:
   # PR 到 master 分支时触发
   pull_request:
     branches: [master]
-    # PR 桌面构建仅 macos-arm64；四平台见 release.yml 或本 workflow 的 workflow_dispatch。
+    # PR 桌面构建仅 windows-x64；四平台见 release.yml 或本 workflow 的 workflow_dispatch。
     # 路径范围化：纯查询端 / 纯文档的改动不触发桌面端（Rust/Tauri）构建。
     # paths-ignore 仅在【全部】改动文件都命中以下模式时跳过——只要触及一个桌面端文件
     #（src/** web/** Cargo.* tauri.conf.json capabilities/** build.rs 等，均不在下列）就照常全量构建。
@@ -47,10 +47,10 @@ jobs:
         id: set
         run: |
           FULL='[{"platform":"macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-arm64.dmg","artifact_path":"target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"platform":"macos-x64","os":"macos-15-intel","target":"x86_64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-x64.dmg","artifact_path":"target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"platform":"windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact_name":"qsl-cardhub-*-windows-x64.msi","artifact_path":"target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"},{"platform":"windows-arm64","os":"windows-11-arm","target":"aarch64-pc-windows-msvc","artifact_name":"qsl-cardhub-*-windows-arm64.msi","artifact_path":"target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi"}]'
-          PR_ONLY='[{"platform":"macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-arm64.dmg","artifact_path":"target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]'
+          PR_ONLY='[{"platform":"windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact_name":"qsl-cardhub-*-windows-x64.msi","artifact_path":"target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"}]'
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             echo "include=${PR_ONLY}" >> "$GITHUB_OUTPUT"
-            echo "PR 桌面构建：仅 macos-arm64"
+            echo "PR 桌面构建：仅 windows-x64"
           else
             echo "include=${FULL}" >> "$GITHUB_OUTPUT"
             echo "完整桌面构建：四平台（workflow_dispatch 等）"
