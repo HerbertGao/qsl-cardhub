@@ -10,6 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{GrayImage, DynamicImage};
 use pdfium_render::prelude::*;
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 /// 获取当前平台的 pdfium 库目录名
 fn get_platform_dir() -> &'static str {
@@ -55,36 +56,38 @@ fn get_executable_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()))
 }
 
-/// 创建 Pdfium 实例
-fn create_pdfium() -> Result<Pdfium> {
-    let platform_dir = get_platform_dir();
-    log::info!("当前平台: {}", platform_dir);
+/// pdfium-render 0.9+ 的库绑定为进程级单例，只能初始化一次。
+static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
 
-    // 构建搜索路径列表
+fn pdfium_search_paths() -> Vec<std::path::PathBuf> {
+    let platform_dir = get_platform_dir();
     let mut search_paths: Vec<std::path::PathBuf> = Vec::new();
 
     // 1. 相对于可执行文件的 resources 目录（打包后的应用）
     if let Some(exe_dir) = get_executable_dir() {
-        // macOS: App.app/Contents/MacOS/exe -> App.app/Contents/Resources
         #[cfg(target_os = "macos")]
         {
             let resources_dir = exe_dir.join("../Resources/resources/pdfium").join(platform_dir);
             search_paths.push(resources_dir);
         }
-        // Windows: 安装目录/exe -> 安装目录/resources
         #[cfg(target_os = "windows")]
         {
             let resources_dir = exe_dir.join("resources/pdfium").join(platform_dir);
             search_paths.push(resources_dir);
         }
-        // 通用：相对于 exe 的 resources 目录
         let resources_dir = exe_dir.join("resources/pdfium").join(platform_dir);
         search_paths.push(resources_dir);
     }
 
     // 2. 开发环境：项目根目录的 resources
-    search_paths.push(std::path::PathBuf::from(format!("./resources/pdfium/{}", platform_dir)));
-    search_paths.push(std::path::PathBuf::from(format!("resources/pdfium/{}", platform_dir)));
+    search_paths.push(std::path::PathBuf::from(format!(
+        "./resources/pdfium/{}",
+        platform_dir
+    )));
+    search_paths.push(std::path::PathBuf::from(format!(
+        "resources/pdfium/{}",
+        platform_dir
+    )));
 
     // 3. 系统路径
     #[cfg(target_os = "macos")]
@@ -93,31 +96,56 @@ fn create_pdfium() -> Result<Pdfium> {
         search_paths.push(std::path::PathBuf::from("/usr/lib"));
     }
 
-    // 尝试从各个路径加载
+    search_paths
+}
+
+fn try_initialize_pdfium() -> Result<Pdfium, String> {
+    let platform_dir = get_platform_dir();
+    log::info!("当前平台: {}", platform_dir);
+
+    let search_paths = pdfium_search_paths();
+
     for path in &search_paths {
         let lib_path = Pdfium::pdfium_platform_library_name_at_path(path);
         log::info!("尝试加载 pdfium: {}", lib_path.display());
 
-        if let Ok(bindings) = Pdfium::bind_to_library(&lib_path) {
-            log::info!("成功加载 pdfium: {}", lib_path.display());
-            return Ok(Pdfium::new(bindings));
+        match Pdfium::bind_to_library(&lib_path) {
+            Ok(bindings) => {
+                log::info!("成功加载 pdfium: {}", lib_path.display());
+                return Ok(Pdfium::new(bindings));
+            }
+            Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+                unreachable!("PDFIUM OnceLock 保证仅初始化一次");
+            }
+            Err(_) => continue,
         }
     }
 
-    // 最后尝试系统默认路径
     log::info!("尝试从系统默认路径加载 pdfium");
-    Pdfium::bind_to_system_library()
-        .map(Pdfium::new)
-        .map_err(|e| {
-            let paths_tried = search_paths.iter()
+    match Pdfium::bind_to_system_library() {
+        Ok(bindings) => Ok(Pdfium::new(bindings)),
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+            unreachable!("PDFIUM OnceLock 保证仅初始化一次");
+        }
+        Err(e) => {
+            let paths_tried = search_paths
+                .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            anyhow::anyhow!(
-                "无法加载 pdfium 库: {}。已尝试路径: {}。请确保 pdfium 库已正确打包。",
-                e, paths_tried
-            )
-        })
+            Err(format!(
+                "无法加载 pdfium 库: {e}。已尝试路径: {paths_tried}。请确保 pdfium 库已正确打包。"
+            ))
+        }
+    }
+}
+
+/// 返回进程内复用的 Pdfium 实例（pdfium-render 0.9+ 绑定不可重复初始化）
+fn get_pdfium() -> Result<&'static Pdfium> {
+    match PDFIUM.get_or_init(try_initialize_pdfium) {
+        Ok(pdfium) => Ok(pdfium),
+        Err(msg) => Err(anyhow::anyhow!("{msg}")),
+    }
 }
 
 /// 面单尺寸配置
@@ -180,15 +208,12 @@ impl PdfRenderer {
         log::info!("开始渲染 PDF，目标尺寸: {}x{} 像素",
             self.size.width_pixels(), self.size.height_pixels());
 
-        // 创建 Pdfium 实例
-        let pdfium = create_pdfium()?;
+        let pdfium = get_pdfium()?;
 
-        // 加载 PDF 文档
         let document = pdfium
             .load_pdf_from_byte_slice(pdf_data, None)
             .context("加载 PDF 文档失败")?;
 
-        // 获取第一页
         let pages = document.pages();
         if pages.len() == 0 {
             bail!("PDF 文档没有页面");
@@ -196,7 +221,6 @@ impl PdfRenderer {
 
         let page = pages.get(0).context("获取 PDF 页面失败")?;
 
-        // 计算渲染配置
         let target_width = self.size.width_pixels() as i32;
         let target_height = self.size.height_pixels() as i32;
 
@@ -237,15 +261,12 @@ impl PdfRenderer {
     pub fn render_pdf_to_preview(&self, pdf_data: &[u8]) -> Result<String> {
         log::info!("渲染 PDF 预览图像");
 
-        // 创建 Pdfium 实例
-        let pdfium = create_pdfium()?;
+        let pdfium = get_pdfium()?;
 
-        // 加载 PDF 文档
         let document = pdfium
             .load_pdf_from_byte_slice(pdf_data, None)
             .context("加载 PDF 文档失败")?;
 
-        // 获取第一页
         let pages = document.pages();
         if pages.len() == 0 {
             bail!("PDF 文档没有页面");
@@ -253,7 +274,6 @@ impl PdfRenderer {
 
         let page = pages.get(0).context("获取 PDF 页面失败")?;
 
-        // 计算渲染配置（预览用更高分辨率以便查看）
         let target_width = self.size.width_pixels() as i32;
         let target_height = self.size.height_pixels() as i32;
 
