@@ -1,22 +1,36 @@
 name: Build
 
 on:
-  # PR 到 master 分支时触发
+  # PR 到 master 分支时触发（仅桌面端相关路径；合并进 master 后不重复跑）
   pull_request:
     branches: [master]
-    # PR 桌面构建仅 windows-x64；四平台见 release.yml 或本 workflow 的 workflow_dispatch。
-    # 路径范围化：纯查询端 / 纯文档的改动不触发桌面端（Rust/Tauri）构建。
-    # paths-ignore 仅在【全部】改动文件都命中以下模式时跳过——只要触及一个桌面端文件
-    #（src/** web/** Cargo.* tauri.conf.json capabilities/** build.rs 等，均不在下列）就照常全量构建。
+    # PR 桌面构建仅 windows-x64；四平台见 release.yml 或 workflow_dispatch。
+    # 白名单 paths：任一改动的文件命中即触发。查询端、纯文档、Dependabot 等不在列表内则不跑本 workflow。
+    # 修改 build / reusable-quality-checks 本身也会触发，便于验证 workflow 变更。
     # ⚠ 前提：Build / Build Summary 不是 master 分支保护的【必需状态检查】（仓主手动合并）。
-    #   若将来把 Build 设为必需检查，本 paths-ignore 跳过会让必需检查永久 pending、卡死合并
-    #   （GitHub path-filter × required-check 死锁）——届时【必须】先改成「必检 gate job 永远运行、
-    #   对无关改动 no-op 报成功」模式，再设必需。
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - '.github/workflows/README.md'
-      - 'web_query_service/**'
+    #   若将来把 Build 设为必需检查，path 过滤会导致无关 PR 上检查被跳过、合并可能 pending
+    #   ——届时【必须】先改成「必检 gate job 永远运行、对无关改动 no-op 报成功」模式，再设必需。
+    paths:
+      - 'src/**'
+      - 'web/**'
+      - 'tests/**'
+      - 'assets/**'
+      - 'resources/**'
+      - 'capabilities/**'
+      - 'config/**'
+      - 'migrations/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'tauri.conf.json'
+      - 'hooks.nsi'
+      - 'Info.plist'
+      - '.taurignore'
+      - '.cargo/**'
+      - '.github/tauri-cli-version'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/reusable-quality-checks.yml'
+      - 'scripts/check-tauri-versions.js'
 
   # 手动触发
   workflow_dispatch:
