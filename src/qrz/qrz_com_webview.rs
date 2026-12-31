@@ -1,11 +1,9 @@
 //! QRZ.com 隐藏 Webview 抓取：绕过 Cloudflare，在真实浏览器上下文中登录与查询。
 
 use anyhow::{Context, Result, anyhow};
-use once_cell::sync::OnceCell;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -16,24 +14,14 @@ const LOGIN_URL: &str = "https://www.qrz.com/login";
 const LOGOUT_URL: &str = "https://www.qrz.com/logout";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const TITLE_RESULT_PREFIX: &str = "__QSL_QRZ_COM__:";
-/// WebKit 等对 `document.title` 长度限制严格；超出后 URI 会被截断导致 JSON 解析失败。
-const EVAL_TITLE_URI_MAX: usize = 480;
-/// 从 sessionStorage 分片读回时单片原始字符数（须为 title 内 JSON 包装后仍低于 `EVAL_TITLE_URI_MAX`）。
-const EVAL_BLOB_SLICE_CHARS: usize = 200;
+/// 单次 `eval_with_callback` 等待上限（大 HTML 一次回传，不走分片）。
+const EVAL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_LOGIN_FETCH_ATTEMPTS: u8 = 3;
 
-static DOC_TITLE_RESULT: OnceCell<Arc<Mutex<Option<String>>>> = OnceCell::new();
 static EVAL_SEQ_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CHALLENGE_UI_SHOWN: AtomicBool = AtomicBool::new(false);
 
 const OTP_INPUT_SELECTOR: &str = r#"input[autocomplete="one-time-code"], input[name="2fcode"], input[name*="2fcode" i], input[id*="2fcode" i], input[name*="otp" i], input[name*="2fa" i]"#;
-
-fn doc_title_slot() -> Arc<Mutex<Option<String>>> {
-    DOC_TITLE_RESULT
-        .get_or_init(|| Arc::new(Mutex::new(None)))
-        .clone()
-}
 
 #[derive(Debug, Deserialize)]
 struct ProbeResult {
@@ -74,7 +62,6 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
         return Ok(win);
     }
 
-    let title_slot = doc_title_slot();
     let win = WebviewWindowBuilder::new(
         app,
         WEBVIEW_LABEL,
@@ -86,13 +73,6 @@ pub fn ensure_hidden_webview(app: &AppHandle) -> Result<WebviewWindow> {
     .visible(false)
     .skip_taskbar(true)
     .inner_size(1024.0, 768.0)
-    .on_document_title_changed(move |_win, title| {
-        if title.starts_with(TITLE_RESULT_PREFIX) {
-            if let Ok(mut guard) = title_slot.lock() {
-                *guard = Some(title);
-            }
-        }
-    })
     .build()
     .context("无法创建 QRZ.com 隐藏 Webview")?;
 
@@ -105,9 +85,6 @@ pub fn webview_clear_browsing_data(app: &AppHandle) -> Result<()> {
     win.clear_all_browsing_data()
         .context("清除 QRZ.com Webview 浏览数据失败")?;
     let _ = win.hide();
-    if let Ok(mut guard) = doc_title_slot().lock() {
-        *guard = None;
-    }
     CHALLENGE_UI_SHOWN.store(false, Ordering::SeqCst);
     Ok(())
 }
@@ -117,12 +94,6 @@ fn clear_challenge_ui_markers(win: &WebviewWindow) {
     let _ = win.eval(r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#);
 }
 
-#[derive(Debug)]
-enum EvalDecodeError {
-    StaleSequence,
-    Other(anyhow::Error),
-}
-
 fn payload_data_as_json_string(payload: &EvalPayload) -> String {
     if payload.data.is_string() {
         return payload.data.as_str().unwrap_or("").to_string();
@@ -130,82 +101,33 @@ fn payload_data_as_json_string(payload: &EvalPayload) -> String {
     payload.data.to_string()
 }
 
-pub(crate) fn eval_payload_exceeds_title_limit(encoded_len: usize) -> bool {
-    encoded_len > EVAL_TITLE_URI_MAX
+/// 包装 Webview 表达式，供 `eval_with_callback` 一次序列化回传（Tauri 将返回值 JSON 化后经回调交给 Rust）。
+pub(crate) fn build_eval_callback_script(expression: &str, seq: u64) -> String {
+    format!(
+        r#"(() => {{
+  try {{
+    const v = ({expression});
+    return {{ seq: {seq}, data: v }};
+  }} catch (e) {{
+    return {{ seq: {seq}, data: {{ error: String(e) }} }};
+  }}
+}})()"#
+    )
 }
 
-pub(crate) fn blob_chunk_count(total_len: usize, chunk_size: usize) -> usize {
-    total_len.div_ceil(chunk_size)
-}
-
-fn decode_eval_payload(
-    encoded_title: &str,
-    expected_seq: u64,
-) -> Result<EvalPayload, EvalDecodeError> {
-    let encoded = encoded_title
-        .strip_prefix(TITLE_RESULT_PREFIX)
-        .ok_or_else(|| EvalDecodeError::Other(anyhow!("无效的 Webview 结果标题")))?;
-    let decoded = urlencoding::decode(encoded)
-        .map_err(|e| EvalDecodeError::Other(anyhow!("解码 Webview 结果失败: {}", e)))?;
-    let payload: EvalPayload = serde_json::from_str(&decoded)
-        .map_err(|e| EvalDecodeError::Other(anyhow!("解析 Webview 结果 JSON 失败: {}", e)))?;
+fn parse_eval_callback_json(result_json: &str, expected_seq: u64) -> Result<String> {
+    let payload: EvalPayload = serde_json::from_str(result_json).with_context(|| {
+        let preview: String = result_json.chars().take(200).collect();
+        format!("解析 Webview 回调 JSON 失败（前 200 字符）: {preview}")
+    })?;
     if payload.seq != expected_seq {
-        return Err(EvalDecodeError::StaleSequence);
+        return Err(anyhow!(
+            "Webview 回调序列号不匹配（期望 {expected_seq}，实际 {}）",
+            payload.seq
+        ));
     }
-    Ok(payload)
-}
-
-fn fetch_blob_payload(
-    win: &WebviewWindow,
-    expected_seq: u64,
-    store_key: &str,
-    encoded_len: usize,
-) -> Result<String, EvalDecodeError> {
-    let mut encoded = String::with_capacity(encoded_len);
-    let mut offset = 0usize;
-    while offset < encoded_len {
-        let end = (offset + EVAL_BLOB_SLICE_CHARS).min(encoded_len);
-        let expr = format!(
-            "(() => sessionStorage.getItem({store_key:?})?.substring({offset}, {end}) ?? '')()"
-        );
-        let chunk = eval_json_blocking(win, &expr).map_err(EvalDecodeError::Other)?;
-        if chunk.len() != end - offset {
-            return Err(EvalDecodeError::Other(anyhow!(
-                "读取 Webview 大块结果不完整（期望 {} 字节，得到 {}）",
-                end - offset,
-                chunk.len()
-            )));
-        }
-        encoded.push_str(&chunk);
-        offset = end;
-    }
-    let _ = win.eval(format!(
-        "try {{ sessionStorage.removeItem({store_key:?}); }} catch (e) {{}}"
-    ));
-
-    let decoded = urlencoding::decode(&encoded)
-        .map_err(|e| EvalDecodeError::Other(anyhow!("解码 Webview 大块结果失败: {}", e)))?;
-    let payload: EvalPayload = serde_json::from_str(&decoded)
-        .map_err(|e| EvalDecodeError::Other(anyhow!("解析 Webview 大块结果 JSON 失败: {}", e)))?;
-    if payload.seq != expected_seq {
-        return Err(EvalDecodeError::StaleSequence);
-    }
-    Ok(payload_data_as_json_string(&payload))
-}
-
-fn materialize_eval_result(
-    win: &WebviewWindow,
-    payload: EvalPayload,
-    expected_seq: u64,
-) -> Result<String, EvalDecodeError> {
-    if let Some(store_key) = payload.data.get("qsl_blob_key").and_then(|v| v.as_str()) {
-        let encoded_len = payload
-            .data
-            .get("len")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| EvalDecodeError::Other(anyhow!("缺少 Webview 大块结果长度")))?
-            as usize;
-        return fetch_blob_payload(win, expected_seq, store_key, encoded_len);
+    if let Some(err) = payload.data.get("error").and_then(|v| v.as_str()) {
+        return Err(anyhow!("Webview 脚本执行错误: {err}"));
     }
     Ok(payload_data_as_json_string(&payload))
 }
@@ -214,87 +136,35 @@ fn js_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// 通过 `document.title` + `on_document_title_changed` 取回 JSON。
-fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
-    let slot = doc_title_slot();
-    if let Ok(mut guard) = slot.lock() {
-        *guard = None;
-    }
-    let expected_seq = EVAL_SEQ_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = win.set_title("QRZ.com");
-
-    let script = format!(
-        r#"try {{
-  const v = ({expression});
-  const seq = {expected_seq};
-  const prefix = {prefix:?};
-  const maxLen = {max_len};
-  document.title = 'QRZ.com';
-  const json = JSON.stringify({{ seq, data: v }});
-  const encoded = encodeURIComponent(json);
-  if (encoded.length <= maxLen) {{
-    document.title = prefix + encoded;
-  }} else {{
-    const storeKey = 'qsl_qrz_blob_' + seq;
-    try {{
-      sessionStorage.setItem(storeKey, encoded);
-      const meta = encodeURIComponent(
-        JSON.stringify({{ seq, data: {{ qsl_blob_key: storeKey, len: encoded.length }} }})
-      );
-      document.title = prefix + meta;
-    }} catch (storeErr) {{
-      const errPayload = encodeURIComponent(
-        JSON.stringify({{ seq, data: {{ error: 'blob_store_failed:' + String(storeErr) }} }})
-      );
-      document.title = prefix + errPayload;
-    }}
-  }}
-}} catch (e) {{
-  const seq = {expected_seq};
-  document.title = 'QRZ.com';
-  const payload = encodeURIComponent(JSON.stringify({{ seq, data: {{ error: String(e) }} }}));
-  document.title = {prefix:?} + payload;
-}}"#,
-        prefix = TITLE_RESULT_PREFIX,
-        max_len = EVAL_TITLE_URI_MAX
-    );
-    win.eval(script).context("Webview eval 失败")?;
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        let title = slot.lock().ok().and_then(|g| g.clone());
-        if let Some(encoded_title) = title {
-            if encoded_title.starts_with(TITLE_RESULT_PREFIX) {
-                match decode_eval_payload(&encoded_title, expected_seq)
-                    .and_then(|payload| materialize_eval_result(win, payload, expected_seq))
-                {
-                    Ok(decoded) => {
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = None;
-                        }
-                        let _ = win.set_title("QRZ.com");
-                        return Ok(decoded);
-                    }
-                    Err(EvalDecodeError::StaleSequence) => {
-                        if let Ok(mut guard) = slot.lock() {
-                            if guard.as_deref() == Some(encoded_title.as_str()) {
-                                *guard = None;
-                            }
-                        }
-                    }
-                    Err(EvalDecodeError::Other(e)) => return Err(e),
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(80));
-    }
-    Err(anyhow!("等待 Webview JavaScript 结果超时"))
-}
-
 async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<String> {
-    tauri::async_runtime::spawn_blocking(move || eval_json_blocking(&win, &expression))
-        .await
-        .context("eval 任务中断")?
+    let expected_seq = EVAL_SEQ_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
+    let script = build_eval_callback_script(&expression, expected_seq);
+
+    let result_slot = Arc::new(Mutex::new(None::<String>));
+    let callback_slot = Arc::clone(&result_slot);
+    win.eval_with_callback(script, move |result_json| {
+        if let Ok(mut guard) = callback_slot.lock() {
+            *guard = Some(result_json);
+        }
+    })
+    .context("Webview eval_with_callback 失败")?;
+
+    let deadline = Instant::now() + EVAL_CALLBACK_TIMEOUT;
+    let result_json = loop {
+        if let Some(json) = result_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            break json;
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!("等待 Webview JavaScript 结果超时"));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    parse_eval_callback_json(&result_json, expected_seq)
 }
 
 fn active_user_challenge_probe_js() -> String {
@@ -870,44 +740,45 @@ mod login_step_tests {
 
 #[cfg(test)]
 mod eval_transport_tests {
-    use super::{
-        EVAL_BLOB_SLICE_CHARS, EVAL_TITLE_URI_MAX, blob_chunk_count,
-        eval_payload_exceeds_title_limit,
-    };
+    use super::{EvalPayload, build_eval_callback_script, parse_eval_callback_json};
 
     #[test]
-    fn large_html_probe_payload_should_use_blob_transport() {
-        let huge_html = "<div>".to_string() + &"x".repeat(50_000) + "</div>";
-        let inner = serde_json::json!({ "ok": true, "html": huge_html });
-        let wrapper = serde_json::json!({ "seq": 42u64, "data": inner });
-        let wrapper_json = wrapper.to_string();
-        let encoded = urlencoding::encode(wrapper_json.as_str());
+    fn eval_callback_script_does_not_use_title_or_session_storage_blob() {
+        let script = build_eval_callback_script("({ pending: 'loading' })", 3);
+        assert!(script.contains("return { seq: 3, data: v }"));
         assert!(
-            eval_payload_exceeds_title_limit(encoded.len()),
-            "呼号页 HTML 编码后应超过 title 安全长度"
+            !script.contains("document.title"),
+            "不应再经 document.title 回传"
         );
         assert!(
-            blob_chunk_count(encoded.len(), EVAL_BLOB_SLICE_CHARS) > 1,
-            "应分多片从 sessionStorage 读回"
+            !script.contains("sessionStorage"),
+            "不应再使用 sessionStorage 分片"
+        );
+        assert!(!script.contains("qsl_qrz_blob"));
+    }
+
+    #[test]
+    fn large_html_roundtrips_in_single_callback_json() {
+        let html = "x".repeat(100_000);
+        let wrapper = serde_json::json!({
+            "seq": 9u64,
+            "data": { "ok": true, "html": html }
+        });
+        let wrapper_json = wrapper.to_string();
+        assert!(wrapper_json.len() > 100_000);
+        let data =
+            parse_eval_callback_json(&wrapper_json, 9).expect("应一次解析约 100KB HTML 回调");
+        let probe: serde_json::Value = serde_json::from_str(&data).expect("data 为合法 JSON");
+        assert_eq!(
+            probe.get("html").and_then(|v| v.as_str()).unwrap().len(),
+            100_000
         );
     }
 
     #[test]
-    fn small_probe_payload_fits_title_channel() {
-        let inner = serde_json::json!({ "pending": "loading" });
-        let wrapper = serde_json::json!({ "seq": 1u64, "data": inner });
-        let wrapper_json = wrapper.to_string();
-        let encoded = urlencoding::encode(wrapper_json.as_str());
-        assert!(
-            !eval_payload_exceeds_title_limit(encoded.len()),
-            "小结果应仍能走单次 title 回传"
-        );
-        assert_eq!(blob_chunk_count(encoded.len(), EVAL_BLOB_SLICE_CHARS), 1);
-    }
-
-    #[test]
-    fn eval_transport_constants_are_conservative() {
-        assert!(EVAL_TITLE_URI_MAX >= 200);
-        assert!(EVAL_BLOB_SLICE_CHARS < EVAL_TITLE_URI_MAX);
+    fn parse_callback_rejects_sequence_mismatch() {
+        let json = r#"{"seq":1,"data":{"pending":"loading"}}"#;
+        let err = parse_eval_callback_json(json, 2).unwrap_err();
+        assert!(err.to_string().contains("序列号不匹配"));
     }
 }
