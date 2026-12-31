@@ -92,7 +92,7 @@ encoding_rs = "0.8"
 
 # 顺丰速运集成
 md5 = "0.8"
-pdfium-render = "0.8"
+pdfium-render = "0.9"
 
 # Windows 平台依赖
 [target.'cfg(windows)'.dependencies]
