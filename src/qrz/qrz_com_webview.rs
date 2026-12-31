@@ -235,6 +235,18 @@ async fn page_awaiting_user_interaction(win: &WebviewWindow) -> Result<bool> {
     Ok(probe.awaiting_user)
 }
 
+/// 进入登录页；若已在同 URL 则强制刷新，避免残留上一次失败提示阻碍重试。
+async fn navigate_login_fresh(win: &WebviewWindow) -> Result<()> {
+    let parsed = Url::parse(LOGIN_URL).with_context(|| format!("无效 URL: {LOGIN_URL}"))?;
+    if win.url().ok().as_ref() == Some(&parsed) {
+        win.eval("location.reload()")
+            .context("刷新 QRZ.com 登录页失败")?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        return Ok(());
+    }
+    navigate(win, LOGIN_URL).await
+}
+
 async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
     let parsed = Url::parse(url).with_context(|| format!("无效 URL: {}", url))?;
     if win.url().ok().as_ref() == Some(&parsed) {
@@ -388,15 +400,6 @@ pub(crate) fn login_step_js(username_json: &str, password_json: &str) -> String 
         )
       ).find((el) => visible(el) && !el.disabled);
 
-    const loginErrorMatch = bodyText.match(
-      /the username you entered is not valid|incorrect|invalid credentials|login failed|错误|失败/i
-    );
-    if (loginErrorMatch) {{
-      sessionStorage.removeItem('qsl_qrz_user_sent');
-      sessionStorage.removeItem('qsl_qrz_pass_sent');
-      return {{ status: 'login_failed', reason: loginErrorMatch[0] }};
-    }}
-
     if (userInput && visible(userInput) && sessionStorage.getItem('qsl_qrz_user_sent') !== '1') {{
       userInput.focus();
       userInput.value = user;
@@ -433,6 +436,19 @@ pub(crate) fn login_step_js(username_json: &str, password_json: &str) -> String 
         return {{ status: 'password_submitted' }};
       }}
       return {{ status: 'password_ready' }};
+    }}
+
+    const userSent = sessionStorage.getItem('qsl_qrz_user_sent') === '1';
+    const passSent = sessionStorage.getItem('qsl_qrz_pass_sent') === '1';
+    if (userSent || passSent) {{
+      const loginErrorMatch = bodyText.match(
+        /the username you entered is not valid|incorrect|invalid credentials|login failed|错误|失败/i
+      );
+      if (loginErrorMatch) {{
+        sessionStorage.removeItem('qsl_qrz_user_sent');
+        sessionStorage.removeItem('qsl_qrz_pass_sent');
+        return {{ status: 'login_failed', reason: loginErrorMatch[0] }};
+      }}
     }}
 
     return {{ status: 'waiting' }};
@@ -491,7 +507,7 @@ where
 /// 在隐藏 Webview 中完成多步登录（凭据仅注入到 Webview JS，不写入日志）。
 pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> Result<()> {
     let win = ensure_hidden_webview(app)?;
-    navigate(&win, LOGIN_URL).await?;
+    navigate_login_fresh(&win).await?;
     reset_login_flags(&win).await?;
 
     let user_js = js_string(username);
@@ -692,6 +708,16 @@ mod login_step_tests {
         assert!(
             script.contains("sessionStorage.removeItem('qsl_qrz_pass_sent')"),
             "登录错误时应清除 pass_sent 避免卡死"
+        );
+        let user_submit = section_start(&script, "username_submitted");
+        let error_check = section_start(&script, "const userSent = sessionStorage");
+        assert!(
+            user_submit < error_check,
+            "应在尝试提交凭据后再根据页面错误判定失败，避免残留文案阻挡重试"
+        );
+        assert!(
+            script.contains("if (userSent || passSent)"),
+            "仅在本轮已提交呼号或密码后才匹配登录失败文案"
         );
     }
 }
