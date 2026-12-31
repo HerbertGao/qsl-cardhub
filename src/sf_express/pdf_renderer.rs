@@ -56,8 +56,8 @@ fn get_executable_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()))
 }
 
-/// pdfium-render 0.9+ 的库绑定为进程级单例，只能初始化一次。
-static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
+/// pdfium-render 0.9+ 的库绑定为进程级单例；仅缓存成功得到的实例，加载失败不缓存以便重试。
+static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 
 fn pdfium_search_paths() -> Vec<std::path::PathBuf> {
     let platform_dir = get_platform_dir();
@@ -99,6 +99,20 @@ fn pdfium_search_paths() -> Vec<std::path::PathBuf> {
     search_paths
 }
 
+/// 在全局 BINDINGS 已由其它路径初始化后，附着到已有绑定（与 `Pdfium::default` 的复用逻辑一致）
+fn pdfium_with_existing_bindings() -> Result<Pdfium, String> {
+    match Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./")) {
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
+        Ok(bindings) => Ok(Pdfium::new(bindings)),
+        Err(PdfiumError::LoadLibraryError(_)) => match Pdfium::bind_to_system_library() {
+            Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
+            Ok(bindings) => Ok(Pdfium::new(bindings)),
+            Err(e) => Err(format!("pdfium 库已初始化但无法附着: {e}")),
+        },
+        Err(e) => Err(format!("pdfium 库已初始化但无法附着: {e}")),
+    }
+}
+
 fn try_initialize_pdfium() -> Result<Pdfium, String> {
     let platform_dir = get_platform_dir();
     log::info!("当前平台: {}", platform_dir);
@@ -115,7 +129,7 @@ fn try_initialize_pdfium() -> Result<Pdfium, String> {
                 return Ok(Pdfium::new(bindings));
             }
             Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
-                unreachable!("PDFIUM OnceLock 保证仅初始化一次");
+                return pdfium_with_existing_bindings();
             }
             Err(_) => continue,
         }
@@ -124,9 +138,7 @@ fn try_initialize_pdfium() -> Result<Pdfium, String> {
     log::info!("尝试从系统默认路径加载 pdfium");
     match Pdfium::bind_to_system_library() {
         Ok(bindings) => Ok(Pdfium::new(bindings)),
-        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
-            unreachable!("PDFIUM OnceLock 保证仅初始化一次");
-        }
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => pdfium_with_existing_bindings(),
         Err(e) => {
             let paths_tried = search_paths
                 .iter()
@@ -142,10 +154,18 @@ fn try_initialize_pdfium() -> Result<Pdfium, String> {
 
 /// 返回进程内复用的 Pdfium 实例（pdfium-render 0.9+ 绑定不可重复初始化）
 fn get_pdfium() -> Result<&'static Pdfium> {
-    match PDFIUM.get_or_init(try_initialize_pdfium) {
-        Ok(pdfium) => Ok(pdfium),
-        Err(msg) => Err(anyhow::anyhow!("{msg}")),
+    if let Some(pdfium) = PDFIUM.get() {
+        return Ok(pdfium);
     }
+
+    let pdfium = try_initialize_pdfium().map_err(anyhow::Error::msg)?;
+
+    if let Some(existing) = PDFIUM.get() {
+        drop(pdfium);
+        return Ok(existing);
+    }
+
+    Ok(PDFIUM.get_or_init(|| pdfium))
 }
 
 /// 面单尺寸配置
