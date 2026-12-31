@@ -54,7 +54,7 @@
 - **云端 API 规范**（GET /ping、POST /sync 请求/响应格式）见：  
   [cloud-sync-api-spec.md](cloud-sync-api-spec.md)。
 
-- **顺丰路由推送**：服务端提供两条路径：正式 `POST /api/sf/route-push`、沙箱 `POST /api/sf/route-push/sandbox`；沙箱触发的用户推送内容带「【沙箱】」标记。请求/响应格式详见 OpenSpec 规范 `openspec/specs/sf-route-push-receiver/spec.md`。
+- **顺丰路由推送**：服务端提供两条路径：正式 `POST /api/sf/route-push`、沙箱 `POST /api/sf/route-push/sandbox`；沙箱触发的用户推送内容带「【沙箱】」标记。契约摘要见 [sf-route-push-receiver.md](sf-route-push-receiver.md)。
 
 ## 阶段 4-A：全局表租户化迁移（0002）
 
@@ -126,7 +126,7 @@ curl -sf -o /dev/null -w '%{http_code}\n' \
 
 ## 新增租户与自托管
 
-> 同步面 API 契约真源是 OpenSpec 主规范 `openspec/specs/cloud-backend-api/spec.md`；面向自托管者的实现指引见 [cloud-sync-api-spec.md](cloud-sync-api-spec.md)。
+> 同步面 API 说明见 [cloud-sync-api-spec.md](cloud-sync-api-spec.md)。
 
 ### 新增租户（用 `mint-credential.mjs` 签发写凭据）
 

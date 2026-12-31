@@ -7,7 +7,7 @@
 ### build.yml - 桌面端构建工作流
 
 **触发条件**：
-- Pull Request 到 master 分支（**路径范围化**：纯 `web_query_service/**`、`openspec/**`、docs 的改动**不触发**——见下）
+- Pull Request 到 master 分支（**路径范围化**：纯 `web_query_service/**`、docs 的改动**不触发**——见下）
 - 手动触发（workflow_dispatch）
 
 **功能**：
@@ -15,7 +15,7 @@
 - 上传构建产物到 GitHub Artifacts
 - 用于桌面端 PR 验证和测试
 
-**路径范围化**：`paths-ignore` 含 `**/*.md`、`docs/**`、`web_query_service/**`、`openspec/**`。仅当 PR 的**全部**改动文件都落在这些区域时才跳过 Rust 构建；只要触及一个桌面端文件（`src/**`、`web/**`、`Cargo.*`、`tauri.conf.json`、`capabilities/**`、`build.rs` 等）就照常全量构建。前提：`Build` 非分支保护必需检查（仓主手动合并），跳过不卡合并。
+**路径范围化**：`paths-ignore` 含 `**/*.md`、`docs/**`、`web_query_service/**`。仅当 PR 的**全部**改动文件都落在这些区域时才跳过 Rust 构建；只要触及一个桌面端文件（`src/**`、`web/**`、`Cargo.*`、`tauri.conf.json`、`capabilities/**`、`build.rs` 等）就照常全量构建。前提：`Build` 非分支保护必需检查（仓主手动合并），跳过不卡合并。
 
 ### web-query-service.yml - 查询端 CI 工作流
 
