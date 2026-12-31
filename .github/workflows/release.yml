@@ -261,9 +261,9 @@ jobs:
               sudo mv ossutil-v1.7.18-mac-amd64/ossutil /usr/local/bin/
             fi
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            # Git Bash on windows-11-arm runners may not have unzip; tar ships with Git for Windows.
+            # Git Bash may lack unzip; plain `tar` is GNU tar and cannot read ZIP — use Windows bsdtar.
             curl -o ossutil.zip https://gosspublic.alicdn.com/ossutil/1.7.18/ossutil-v1.7.18-windows-amd64.zip
-            tar -xf ossutil.zip
+            /c/Windows/System32/tar.exe -xf ossutil.zip
             mv ossutil-v1.7.18-windows-amd64/ossutil.exe /c/Windows/System32/
           fi
           ossutil --version
