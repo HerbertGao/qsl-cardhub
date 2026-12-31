@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# cmd_import_cert 写入的临时 .p12；须在函数外可见，供 EXIT trap 在 set -u 下安全清理
+TMP_P12=""
+
 usage() {
   echo "用法: $0 <validate|import-cert|write-api-key|notarize-staple-dmg|verify-artifacts> [参数...]" >&2
   exit 2
@@ -111,11 +114,10 @@ cmd_import_cert() {
   : "${APPLE_CERTIFICATE_PASSWORD:?}"
   : "${KEYCHAIN_PASSWORD:?}"
 
-  local p12
-  p12="${RUNNER_TEMP:?}/apple-signing-certificate.p12"
-  trap 'rm -f "$p12"' EXIT
+  TMP_P12="${RUNNER_TEMP:?}/apple-signing-certificate.p12"
+  trap 'rm -f "${TMP_P12:-}"' EXIT
 
-  echo "$APPLE_CERTIFICATE" | base64 --decode >"$p12"
+  echo "$APPLE_CERTIFICATE" | base64 --decode >"$TMP_P12"
 
   security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
   security default-keychain -s build.keychain
@@ -123,7 +125,7 @@ cmd_import_cert() {
   # 发版作业含编译与公证，禁用超时自动上锁（默认 3600s 会导致构建后 DMG 签名找不到私钥）。
   # 勿使用 set-keychain-settings -t 0：在 CI 上会触发 SecKeychainSetSettings 交互授权并永久挂起。
   security set-keychain-settings build.keychain
-  security import "$p12" -k build.keychain -f pkcs12 -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+  security import "$TMP_P12" -k build.keychain -f pkcs12 -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
 
   local cert_id
