@@ -199,11 +199,21 @@ jobs:
         run: |
           BUILD_ARGS=(--target "${{ matrix.target }}")
           if [[ "${{ matrix.platform }}" == macos-* ]]; then
-            # 仅发版 macOS 启用 Developer ID；PR / build.yml 不注入此配置
+            # Tauri bundler 主要公证 .app；DMG 在后续步骤单独提交公证并 staple
+            if [ "${MACOS_NOTARIZE_VIA:-}" = "api" ]; then
+              unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            fi
             MACOS_SIGN_CONFIG='{"bundle":{"macOS":{"signingIdentity":"Developer ID Application: HAO BO GAO (7D7486BA97)"}}}'
             BUILD_ARGS+=(--config "$MACOS_SIGN_CONFIG")
           fi
           cargo tauri build "${BUILD_ARGS[@]}"
+
+      - name: 公证并 staple DMG（发版下载物）
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: |
+          DMG_PATH=$(find ${{ matrix.bundle_path }}/dmg -name "*.dmg" | head -n 1)
+          bash scripts/ci/macos-apple-release.sh notarize-staple-dmg "$DMG_PATH"
 
       - name: 校验 macOS 签名与公证订书
         if: startsWith(matrix.platform, 'macos')

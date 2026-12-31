@@ -1,12 +1,56 @@
 #!/usr/bin/env bash
-# macOS 发版：校验凭据、导入 Developer ID 证书、验证签名与公证订书（供 release.yml 调用）
+# macOS 发版：校验凭据、导入 Developer ID 证书、DMG 公证订书、验证产物（供 release.yml 调用）
 # 不得在此脚本或日志中打印任何 secret 明文。
 
 set -euo pipefail
 
 usage() {
-  echo "用法: $0 <validate|import-cert|write-api-key|verify-artifacts> [参数...]" >&2
+  echo "用法: $0 <validate|import-cert|write-api-key|notarize-staple-dmg|verify-artifacts> [参数...]" >&2
   exit 2
+}
+
+notarize_has_apple_id() {
+  [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]
+}
+
+notarize_has_api() {
+  [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_BASE64:-}" ]
+}
+
+apple_id_partial() {
+  local any=false all=true
+  [ -n "${APPLE_ID:-}" ] && any=true || all=false
+  [ -n "${APPLE_PASSWORD:-}" ] && any=true || all=false
+  [ -n "${APPLE_TEAM_ID:-}" ] && any=true || all=false
+  $any && ! $all
+}
+
+api_partial() {
+  local any=false all=true
+  [ -n "${APPLE_API_ISSUER:-}" ] && any=true || all=false
+  [ -n "${APPLE_API_KEY:-}" ] && any=true || all=false
+  [ -n "${APPLE_API_KEY_BASE64:-}" ] && any=true || all=false
+  $any && ! $all
+}
+
+run_notarytool_submit() {
+  local artifact="$1"
+  shift
+  local -a args=(submit "$artifact" --wait)
+  if notarize_has_api && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+    xcrun notarytool "${args[@]}" \
+      --key "$APPLE_API_KEY_PATH" \
+      --key-id "$APPLE_API_KEY" \
+      --issuer "$APPLE_API_ISSUER"
+  elif notarize_has_apple_id; then
+    xcrun notarytool "${args[@]}" \
+      --apple-id "$APPLE_ID" \
+      --password "$APPLE_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID"
+  else
+    echo "::error::公证凭据未配置完整，无法提交 notarytool。" >&2
+    exit 1
+  fi
 }
 
 cmd_validate() {
@@ -15,12 +59,19 @@ cmd_validate() {
   [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ] && missing+=("APPLE_CERTIFICATE_PASSWORD")
   [ -z "${KEYCHAIN_PASSWORD:-}" ] && missing+=("KEYCHAIN_PASSWORD")
 
+  if apple_id_partial; then
+    missing+=("APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID 须三者齐全，或全部留空")
+  fi
+  if api_partial; then
+    missing+=("APPLE_API_ISSUER / APPLE_API_KEY / APPLE_API_KEY_BASE64 须三者齐全，或全部留空")
+  fi
+
   local has_apple_id=false
   local has_api=false
-  if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+  if notarize_has_apple_id; then
     has_apple_id=true
   fi
-  if [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_BASE64:-}" ]; then
+  if notarize_has_api; then
     has_api=true
   fi
   if [ "$has_apple_id" = false ] && [ "$has_api" = false ]; then
@@ -35,6 +86,14 @@ cmd_validate() {
       echo "::error::  - ${name}"
     done
     exit 1
+  fi
+
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    if [ "$has_api" = true ]; then
+      echo "MACOS_NOTARIZE_VIA=api" >>"$GITHUB_ENV"
+    else
+      echo "MACOS_NOTARIZE_VIA=apple-id" >>"$GITHUB_ENV"
+    fi
   fi
 
   echo "macOS 发版 Apple 凭据检查通过（未输出 secret 内容）。"
@@ -71,16 +130,34 @@ cmd_import_cert() {
 }
 
 cmd_write_api_key() {
-  if [ -z "${APPLE_API_KEY_BASE64:-}" ]; then
+  if ! notarize_has_api; then
     return 0
   fi
-  : "${APPLE_API_KEY:?}"
   local key_path
   key_path="${RUNNER_TEMP:?}/AuthKey_${APPLE_API_KEY}.p8"
   echo "$APPLE_API_KEY_BASE64" | base64 --decode >"$key_path"
   chmod 600 "$key_path"
   echo "APPLE_API_KEY_PATH=$key_path" >>"${GITHUB_ENV:?}"
   echo "已写入 App Store Connect API 密钥文件路径（非 secret）。"
+}
+
+cmd_notarize_staple_dmg() {
+  local dmg_path="$1"
+  : "${APPLE_SIGNING_IDENTITY:?}"
+
+  if [ ! -f "$dmg_path" ]; then
+    echo "::error::未找到 DMG: $dmg_path" >&2
+    exit 1
+  fi
+
+  echo "对 DMG 重新签名（Developer ID）: $dmg_path"
+  codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg_path"
+
+  echo "向 Apple 提交 DMG 公证并等待结果"
+  run_notarytool_submit "$dmg_path"
+
+  echo "将公证票据 staple 到 DMG"
+  xcrun stapler staple "$dmg_path"
 }
 
 cmd_verify_artifacts() {
@@ -119,6 +196,10 @@ main() {
     validate) cmd_validate ;;
     import-cert) cmd_import_cert ;;
     write-api-key) cmd_write_api_key ;;
+    notarize-staple-dmg)
+      [ $# -eq 2 ] || usage
+      cmd_notarize_staple_dmg "$2"
+      ;;
     verify-artifacts)
       [ $# -eq 3 ] || usage
       cmd_verify_artifacts "$2" "$3"
