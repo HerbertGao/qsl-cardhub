@@ -481,4 +481,16 @@ mod tests {
         // 第二行应该是 0xFF（8 个白点，所有位为1）
         assert_eq!(data[1], 0xFF);
     }
+
+    /// pdfium-render 0.9+ 绑定只能初始化一次；连续调用应复用同一实例或同一错误。
+    #[test]
+    fn test_get_pdfium_repeated_calls() {
+        let first = get_pdfium();
+        let second = get_pdfium();
+        match (&first, &second) {
+            (Ok(a), Ok(b)) => assert!(std::ptr::eq(*a, *b)),
+            (Err(_), Err(_)) => {}
+            _ => panic!("连续 get_pdfium 应同时成功或同时失败"),
+        }
+    }
 }
