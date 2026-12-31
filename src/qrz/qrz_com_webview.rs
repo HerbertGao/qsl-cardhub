@@ -162,7 +162,9 @@ fn eval_json_blocking(win: &WebviewWindow, expression: &str) -> Result<String> {
                     }
                     Err(EvalDecodeError::StaleSequence) => {
                         if let Ok(mut guard) = slot.lock() {
-                            *guard = None;
+                            if guard.as_deref() == Some(encoded_title.as_str()) {
+                                *guard = None;
+                            }
                         }
                     }
                     Err(EvalDecodeError::Other(e)) => return Err(e),
@@ -182,15 +184,20 @@ async fn eval_json_async(win: WebviewWindow, expression: String) -> Result<Strin
 
 const INTERACTIVE_CHALLENGE_PROBE_JS: &str = r#"
 (() => {
+  const awaitingFlag = sessionStorage.getItem('qsl_qrz_awaiting_user') === '1';
+  if (!awaitingFlag) {
+    return { awaiting_user: false };
+  }
   const bodyText = (document.body && document.body.innerText) || '';
+  const visible = (el) => !!(el && !el.disabled && el.offsetParent !== null);
   const interactiveCaptcha = !!(
-    document.querySelector('.cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]')
+    visible(document.querySelector('.cf-turnstile, #challenge-form'))
     && /verify you are human|complete the security check/i.test(bodyText)
   );
-  const needs2fa = !!(
-    /two.factor|2fa|authenticator|verification code|验证码/i.test(bodyText)
-    || document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')
+  const otpInput = document.querySelector(
+    'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]'
   );
+  const needs2fa = visible(otpInput);
   return { awaiting_user: interactiveCaptcha || needs2fa };
 })()
 "#;
@@ -217,6 +224,8 @@ async fn navigate(win: &WebviewWindow, url: &str) -> Result<()> {
         if page_awaiting_user_interaction(win).await? {
             return handle_interactive_challenge(win);
         }
+        let _ =
+            win.eval(r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#);
         let _ = win.hide();
     }
 
@@ -327,9 +336,12 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
     if (/just a moment|checking your browser/i.test(bodyText)) {{
       return {{ status: 'cloudflare' }};
     }}
+    const otpInput = document.querySelector(
+      'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]'
+    );
     if (
-      /two.factor|2fa|authenticator|verification code|验证码/i.test(bodyText)
-      || document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')
+      otpInput && !otpInput.disabled && otpInput.offsetParent !== null
+      && (location.pathname.includes('/login') || sessionStorage.getItem('qsl_qrz_awaiting_user') === '1')
     ) {{
       return {{ status: 'needs_user', needs_user: true }};
     }}
@@ -392,6 +404,8 @@ fn login_step_js(username_json: &str, password_json: &str) -> String {
 
 fn handle_interactive_challenge(win: &WebviewWindow) -> Result<()> {
     log::warn!("QRZ.com 需要人工完成验证，正在显示 Webview");
+    let _ =
+        win.eval(r#"try { sessionStorage.setItem('qsl_qrz_awaiting_user', '1'); } catch (e) {}"#);
     let _ = win.show();
     let _ = win.set_focus();
     Err(anyhow!(
@@ -469,6 +483,9 @@ pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> R
         }
         if step.status == "logged_in" {
             log::info!("QRZ.com Webview 登录成功");
+            let _ = win.eval(
+                r#"try { sessionStorage.removeItem('qsl_qrz_awaiting_user'); } catch (e) {}"#,
+            );
             let _ = win.hide();
             return Ok(());
         }
