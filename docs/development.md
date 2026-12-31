@@ -301,7 +301,7 @@ git push origin master --tags
 |------|------|---------|
 | Node.js | 22+ | [nvm](https://github.com/nvm-sh/nvm)（仅本地开发构建，非桌面运行时依赖） |
 | pnpm | 9+ | `npm install -g pnpm` |
-| Wrangler | 4+ | 项目 devDependency，无需全局安装 |
+| Wrangler | 4.177+ | 项目 devDependency，无需全局安装（当前版本要求 Node **≥22.19**） |
 
 ### 2.2 项目结构
 
