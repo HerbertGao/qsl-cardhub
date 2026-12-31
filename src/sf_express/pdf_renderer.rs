@@ -213,8 +213,10 @@ impl PdfRenderer {
             .render_with_config(&render_config)
             .context("渲染 PDF 页面失败")?;
 
-        // 转换为 image crate 的格式
-        let image = bitmap.as_image();
+        // 转换为 image crate 的格式（pdfium-render 0.9+ 返回 Result）
+        let image = bitmap
+            .as_image()
+            .context("将 PDF 位图转换为图像失败")?;
 
         // 转换为灰度图像
         let gray_image = image.to_luma8();
@@ -268,8 +270,10 @@ impl PdfRenderer {
             .render_with_config(&render_config)
             .context("渲染 PDF 页面失败")?;
 
-        // 转换为 image crate 的格式
-        let image = bitmap.as_image();
+        // 转换为 image crate 的格式（pdfium-render 0.9+ 返回 Result）
+        let image = bitmap
+            .as_image()
+            .context("将 PDF 位图转换为图像失败")?;
         let dynamic_image = DynamicImage::ImageRgba8(image.to_rgba8());
 
         // 编码为 PNG
