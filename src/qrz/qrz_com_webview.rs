@@ -192,7 +192,19 @@ async fn ensure_webview_eval_runtime(win: &WebviewWindow) -> Result<()> {
         return Ok(());
     }
 
-    let current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+    // 新建 Webview 后 `url()` 可能短暂为空，此时直接 warmup 会触发 wry 丢弃首帧回调。
+    let url_settle_deadline = Instant::now() + Duration::from_secs(10);
+    let mut current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+    while current_url.is_empty() && Instant::now() < url_settle_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+    }
+    if current_url.is_empty() {
+        let parsed = Url::parse(WEBVIEW_STUB_HTML_URL).context("无效 Webview 预热 URL")?;
+        win.navigate(parsed).context("Webview 初始 data URL 导航失败")?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+    }
 
     // 仅在确实停在 about:blank 时加载 stub；勿在 URL 暂空或正在进入 QRZ 时打断导航。
     if current_url == "about:blank" {
@@ -606,6 +618,12 @@ where
 /// 在隐藏 Webview 中完成多步登录（凭据仅注入到 Webview JS，不写入日志）。
 pub async fn webview_login(app: &AppHandle, username: &str, password: &str) -> Result<()> {
     let win = ensure_hidden_webview(app)?;
+    ensure_webview_eval_runtime(&win).await?;
+
+    if CHALLENGE_UI_SHOWN.load(Ordering::SeqCst) && !webview_on_qrz_login_path(&win) {
+        clear_challenge_ui_markers(&win);
+        let _ = win.hide();
+    }
 
     if page_awaiting_user_interaction(&win).await? {
         return handle_interactive_challenge(&win);
