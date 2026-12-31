@@ -35,7 +35,7 @@ print_step() {
 
 # 获取版本号
 get_version() {
-    grep '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/'
+    sed -n '/^\[package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1
 }
 
 # 检查命令是否存在

@@ -32,10 +32,11 @@ function Print-Step {
 
 # 获取版本号
 function Get-AppVersion {
-    $cargoContent = Get-Content "Cargo.toml"
-    $versionLine = $cargoContent | Where-Object { $_ -match '^version = "(.+)"' }
-    if ($versionLine -match '"(.+)"') {
-        return $Matches[1]
+    $inPackage = $false
+    foreach ($line in Get-Content "Cargo.toml") {
+        if ($line -match '^\[package\]') { $inPackage = $true; continue }
+        if ($inPackage -and $line -match '^\[') { break }
+        if ($inPackage -and $line -match '^version = "(.+)"') { return $Matches[1] }
     }
     return "0.0.0"
 }
