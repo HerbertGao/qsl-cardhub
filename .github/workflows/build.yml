@@ -4,6 +4,7 @@ on:
   # PR 到 master 分支时触发
   pull_request:
     branches: [master]
+    # PR 桌面构建仅 macos-arm64；四平台见 release.yml 或本 workflow 的 workflow_dispatch。
     # 路径范围化：纯查询端 / 纯文档的改动不触发桌面端（Rust/Tauri）构建。
     # paths-ignore 仅在【全部】改动文件都命中以下模式时跳过——只要触及一个桌面端文件
     #（src/** web/** Cargo.* tauri.conf.json capabilities/** build.rs 等，均不在下列）就照常全量构建。
@@ -33,8 +34,31 @@ jobs:
     name: Quality Checks
     uses: ./.github/workflows/reusable-quality-checks.yml
 
+  build-matrix:
+    name: 选择构建矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设定矩阵
+        id: set
+        run: |
+          FULL='[{"platform":"macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-arm64.dmg","artifact_path":"target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"},{"platform":"macos-x64","os":"macos-15-intel","target":"x86_64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-x64.dmg","artifact_path":"target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"},{"platform":"windows-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact_name":"qsl-cardhub-*-windows-x64.msi","artifact_path":"target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"},{"platform":"windows-arm64","os":"windows-11-arm","target":"aarch64-pc-windows-msvc","artifact_name":"qsl-cardhub-*-windows-arm64.msi","artifact_path":"target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi"}]'
+          PR_ONLY='[{"platform":"macos-arm64","os":"macos-latest","target":"aarch64-apple-darwin","artifact_name":"qsl-cardhub-*-macos-arm64.dmg","artifact_path":"target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"}]'
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "include=${PR_ONLY}" >> "$GITHUB_OUTPUT"
+            echo "PR 桌面构建：仅 macos-arm64"
+          else
+            echo "include=${FULL}" >> "$GITHUB_OUTPUT"
+            echo "完整桌面构建：四平台（workflow_dispatch 等）"
+          fi
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: build-matrix
     runs-on: ${{ matrix.os }}
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -42,34 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # macOS Apple Silicon (ARM64)
-          - platform: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: qsl-cardhub-*-macos-arm64.dmg
-            artifact_path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-
-          # macOS Intel (x86_64)
-          - platform: macos-x64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_name: qsl-cardhub-*-macos-x64.dmg
-            artifact_path: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-
-          # Windows x64
-          - platform: windows-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_name: qsl-cardhub-*-windows-x64.msi
-            artifact_path: target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-
-          # Windows ARM64
-          - platform: windows-arm64
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            artifact_name: qsl-cardhub-*-windows-arm64.msi
-            artifact_path: target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi
+        include: ${{ fromJSON(needs.build-matrix.outputs.include) }}
 
     steps:
       - name: 检出代码
@@ -96,7 +93,6 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -104,6 +100,17 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: 缓存 Tauri CLI
+        uses: actions/cache@v4
+        id: tauri-cli-cache
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-tauri-cli-${{ hashFiles('.github/tauri-cli-version') }}
 
       - name: 安装前端依赖
         working-directory: web
@@ -120,15 +127,14 @@ jobs:
           TOML
 
       - name: 安装 Tauri CLI
-        run: cargo install tauri-cli --version "^2.0" --locked --force
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          TAURI_CLI_VERSION=$(tr -d '[:space:]' < .github/tauri-cli-version)
+          cargo install tauri-cli --version "${TAURI_CLI_VERSION}" --locked
 
       - name: 构建 Tauri 应用
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 30
-          max_attempts: 3
-          retry_wait_seconds: 10
-          command: cargo tauri build --target ${{ matrix.target }}
+        run: cargo tauri build --target ${{ matrix.target }}
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4

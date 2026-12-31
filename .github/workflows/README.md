@@ -11,7 +11,8 @@
 - 手动触发（workflow_dispatch）
 
 **功能**：
-- 在 macOS (ARM64 + x64)、Windows (x64 + ARM64) 平台并行构建桌面端（Rust/Tauri）
+- **Pull Request**：仅在 macOS ARM64 上构建桌面端（减轻 CI）
+- **手动触发（workflow_dispatch）**：在 macOS (ARM64 + x64)、Windows (x64 + ARM64) 四平台并行构建
 - 上传构建产物到 GitHub Artifacts
 - 用于桌面端 PR 验证和测试
 
@@ -136,10 +137,11 @@ git push origin v0.4.0
 
 为了加快构建速度，工作流使用了以下缓存：
 
-- **Cargo 缓存**（桌面端）：`~/.cargo`, `target/`
+- **Cargo 缓存**（桌面端）：`~/.cargo/registry`、`target/`（不含 `~/.cargo/bin`，避免与 CLI 缓存冲突）
+- **Tauri CLI 缓存**：`~/.cargo/bin/cargo-tauri` 等；版本钉在 `.github/tauri-cli-version`，改文件即失效
 - **pnpm 缓存**：经 `actions/setup-node` 的 `cache: pnpm` + `cache-dependency-path` 指向对应 `pnpm-lock.yaml`（桌面端 `web/pnpm-lock.yaml`、查询端 `web_query_service/pnpm-lock.yaml`）。本仓用 pnpm、非 npm。
 
-缓存键基于 lockfile 的哈希值，依赖更新时会自动失效。
+Cargo 缓存键基于 `Cargo.lock` 哈希；Tauri CLI 缓存键基于 `tauri-cli-version` 文件哈希。
 
 ## 故障排查
 
