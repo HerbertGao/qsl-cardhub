@@ -32,7 +32,9 @@ jobs:
         working-directory: web
         run: pnpm install --frozen-lockfile
 
+      # Dependabot 无法在同一 PR 内同时改 Cargo 与 npm；跨生态 Tauri 对齐由仓主成对合并 PR 时把关。
       - name: Tauri 主次版本一致性
+        if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
         working-directory: web
         run: pnpm run check:tauri-versions
 

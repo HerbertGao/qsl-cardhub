@@ -9,8 +9,17 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     groups:
+      # tauri / tauri-plugin-* 与 web 的 @tauri-apps/* 跨生态对齐，单独成 PR，避免拖累其它 crate。
+      tauri-rust:
+        patterns:
+          - "tauri"
+          - "tauri-*"
+        update-types: [minor, patch]
       cargo-minor-patch:
         patterns: ["*"]
+        exclude-patterns:
+          - "tauri"
+          - "tauri-*"
         update-types: [minor, patch]
 
   # 桌面前端（pnpm，web/package.json）。

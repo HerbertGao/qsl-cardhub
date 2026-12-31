@@ -34,8 +34,10 @@ jobs:
     name: Quality Checks
     uses: ./.github/workflows/reusable-quality-checks.yml
 
+  # Dependabot PR 无法读取仓库 Actions secrets；createUpdaterArtifacts 需签名私钥，否则会失败。
   build-matrix:
     name: 选择构建矩阵
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     outputs:
       include: ${{ steps.set.outputs.include }}
@@ -59,6 +61,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: build-matrix
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ${{ matrix.os }}
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -155,12 +158,18 @@ jobs:
     steps:
       - name: 检查构建状态
         run: |
-          if [ "${{ needs.build.result }}" == "success" ] && [ "${{ needs.quality-checks.result }}" == "success" ]; then
-            echo "✅ 构建与检查全部成功"
+          QC="${{ needs.quality-checks.result }}"
+          BUILD="${{ needs.build.result }}"
+          if [ "$QC" = "success" ] && { [ "$BUILD" = "success" ] || [ "$BUILD" = "skipped" ]; }; then
+            if [ "$BUILD" = "skipped" ]; then
+              echo "✅ 质量检查成功（Dependabot PR 已跳过需签名的桌面构建）"
+            else
+              echo "✅ 构建与检查全部成功"
+            fi
             exit 0
           else
             echo "❌ 构建或检查存在失败"
-            echo "build: ${{ needs.build.result }}"
-            echo "quality-checks: ${{ needs.quality-checks.result }}"
+            echo "build: $BUILD"
+            echo "quality-checks: $QC"
             exit 1
           fi
