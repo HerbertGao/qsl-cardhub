@@ -138,7 +138,7 @@ git push origin v0.4.0
 为了加快构建速度，工作流使用了以下缓存：
 
 - **Cargo 缓存**（桌面端）：`~/.cargo/registry`、`target/`（不含 `~/.cargo/bin`，避免与 CLI 缓存冲突）
-- **Tauri CLI 缓存**：`~/.cargo/bin/cargo-tauri` 等；版本钉在 `.github/tauri-cli-version`，改文件即失效
+- **Tauri CLI 缓存**：`cargo-tauri` / `cargo-tauri.exe` 及 registry；缓存键含 `runner.os` + `runner.arch`；版本钉在 `.github/tauri-cli-version`，改文件即失效
 - **pnpm 缓存**：经 `actions/setup-node` 的 `cache: pnpm` + `cache-dependency-path` 指向对应 `pnpm-lock.yaml`（桌面端 `web/pnpm-lock.yaml`、查询端 `web_query_service/pnpm-lock.yaml`）。本仓用 pnpm、非 npm。
 
 Cargo 缓存键基于 `Cargo.lock` 哈希；Tauri CLI 缓存键基于 `tauri-cli-version` 文件哈希。

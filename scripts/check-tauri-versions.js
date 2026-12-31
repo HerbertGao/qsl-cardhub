@@ -37,7 +37,8 @@ function majorMinor(version) {
 function parseCargoLockVersions(lockText) {
   /** @type {Record<string, string>} */
   const versions = {};
-  const blocks = lockText.split(/\n\[\[package\]\]\n/);
+  const normalized = lockText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blocks = normalized.split(/\n\[\[package\]\]\n/);
   for (const block of blocks) {
     const nameMatch = block.match(/^name = "([^"]+)"/m);
     const versionMatch = block.match(/^version = "([^"]+)"/m);
